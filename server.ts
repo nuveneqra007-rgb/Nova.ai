@@ -29,7 +29,6 @@ app.set('trust proxy', 1);
 // ── Security Headers (Express fallback fuera de Vercel) ──────────────────────
 app.use((_req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
   next();
@@ -55,20 +54,30 @@ if (extraOrigins) {
   }
 }
 
-app.use(
+app.use((req, res, next) => {
+  const requestHost = (req.headers['x-forwarded-host'] || req.headers.host || '').toString().split(',')[0].trim();
   cors({
     origin: (origin, callback) => {
       if (!origin) return callback(null, true);
       if (allowedOrigins.has(origin)) {
         return callback(null, true);
       }
+      if (requestHost) {
+        try {
+          if (new URL(origin).host === requestHost) {
+            return callback(null, true);
+          }
+        } catch {
+          // Invalid origin URL
+        }
+      }
       return callback(new Error('Origen no permitido por CORS'), false);
     },
     credentials: true,
     methods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
-  })
-);
+  })(req, res, next);
+});
 
 app.use(express.json({ limit: '5mb' }));
 
@@ -151,7 +160,7 @@ function resolveAuthenticatedUser(req: express.Request, res: express.Response): 
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(signed)}`,
     'Path=/',
     'HttpOnly',
-    'SameSite=Lax',
+    isHttps ? 'SameSite=None' : 'SameSite=Lax',
     'Max-Age=31536000',
   ];
   if (isHttps) {

@@ -447,12 +447,24 @@ function createAssistantBubble({ initialProvider = 'Conectando...', initialLaten
   metaLeft.appendChild(providerEl);
   metaLeft.appendChild(latencyEl);
 
+  const metaRight = document.createElement('div');
+  metaRight.className = 'routing-actions';
+
+  const copyResponseBtn = document.createElement('button');
+  copyResponseBtn.type = 'button';
+  copyResponseBtn.className = 'copy-response-btn';
+  copyResponseBtn.textContent = 'Copiar';
+  copyResponseBtn.hidden = !isStatic;
+
   const labelEl = document.createElement('span');
   labelEl.className = 'routing-label';
   labelEl.textContent = 'Proof of Routing';
 
+  metaRight.appendChild(copyResponseBtn);
+  metaRight.appendChild(labelEl);
+
   header.appendChild(metaLeft);
-  header.appendChild(labelEl);
+  header.appendChild(metaRight);
 
   const contentEl = document.createElement('div');
   contentEl.className = 'assistant-content';
@@ -466,16 +478,59 @@ function createAssistantBubble({ initialProvider = 'Conectando...', initialLaten
     `;
   }
 
+  const routingSourcesEl = document.createElement('div');
+  routingSourcesEl.className = 'routing-sources';
+
   const routingNoteEl = document.createElement('div');
   routingNoteEl.className = 'routing-note';
 
   bubble.appendChild(header);
   bubble.appendChild(contentEl);
+  bubble.appendChild(routingSourcesEl);
   bubble.appendChild(routingNoteEl);
   row.appendChild(bubble);
   messagesWrapper.appendChild(row);
 
-  return { bubbleEl: bubble, contentEl, providerEl, latencyEl, routingNoteEl };
+  return { bubbleEl: bubble, contentEl, providerEl, latencyEl, routingNoteEl, routingSourcesEl, copyResponseBtn };
+}
+
+function wireCopyResponseButton(btn, getText) {
+  if (!btn) return;
+  btn.hidden = false;
+  btn.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(getText() || '');
+      btn.textContent = 'Copiado';
+      btn.classList.add('copied');
+      setTimeout(() => {
+        btn.textContent = 'Copiar';
+        btn.classList.remove('copied');
+      }, 1800);
+    } catch {
+      showDockNotice('No se pudo copiar la respuesta.');
+    }
+  };
+}
+
+function renderGroundingSources(container, sources) {
+  if (!container || !Array.isArray(sources) || sources.length === 0) return;
+  container.innerHTML = '';
+
+  const label = document.createElement('span');
+  label.className = 'sources-label';
+  label.textContent = 'Fuentes';
+  container.appendChild(label);
+
+  sources.forEach((src) => {
+    if (!src || typeof src.uri !== 'string' || !/^https?:\/\//i.test(src.uri)) return;
+    const link = document.createElement('a');
+    link.className = 'source-link';
+    link.href = src.uri;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.textContent = src.title || src.uri;
+    container.appendChild(link);
+  });
 }
 
 function scrollToBottom() {
@@ -514,8 +569,17 @@ async function handleSend() {
   attachedImages = [];
   renderImagePreviews();
 
-  const { contentEl, providerEl, latencyEl, routingNoteEl } = createAssistantBubble();
+  const {
+    contentEl,
+    providerEl,
+    latencyEl,
+    routingNoteEl,
+    routingSourcesEl,
+    copyResponseBtn,
+  } = createAssistantBubble();
   scrollToBottom();
+
+  let renderRafId = null;
 
   try {
     activeStreamController = new AbortController();
@@ -543,6 +607,16 @@ async function handleSend() {
     let accumulatedText = '';
     let isFirstChunk = true;
 
+    const scheduleRender = () => {
+      if (renderRafId !== null) return;
+      renderRafId = requestAnimationFrame(() => {
+        renderRafId = null;
+        contentEl.innerHTML = sanitizeMarkdown(accumulatedText);
+        enhanceCodeBlocks(contentEl);
+        scrollToBottom();
+      });
+    };
+
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -569,21 +643,39 @@ async function handleSend() {
           } else if (event.type === 'chunk') {
             if (isFirstChunk) {
               contentEl.innerHTML = '';
+              contentEl.classList.add('streaming');
               isFirstChunk = false;
             }
             accumulatedText += event.text;
-            contentEl.innerHTML = sanitizeMarkdown(accumulatedText);
-            scrollToBottom();
+            scheduleRender();
           } else if (event.type === 'done') {
+            if (renderRafId !== null) {
+              cancelAnimationFrame(renderRafId);
+              renderRafId = null;
+            }
+            contentEl.classList.remove('streaming');
+            const finalBody = event.full_text || accumulatedText;
+            contentEl.innerHTML = sanitizeMarkdown(finalBody);
+            enhanceCodeBlocks(contentEl);
+
             providerEl.className = `routing-provider ${getProviderClass(event.provider)}`;
             providerEl.textContent = event.provider;
             latencyEl.textContent = `· ${event.latency_ms} ms`;
-            enhanceCodeBlocks(contentEl);
+            wireCopyResponseButton(copyResponseBtn, () => finalBody);
+
+            if (Array.isArray(event.sources) && event.sources.length > 0) {
+              renderGroundingSources(routingSourcesEl, event.sources);
+            }
 
             if (event.failover_note) {
               routingNoteEl.innerHTML = sanitizeMarkdown(event.failover_note);
             }
           } else if (event.type === 'error') {
+            if (renderRafId !== null) {
+              cancelAnimationFrame(renderRafId);
+              renderRafId = null;
+            }
+            contentEl.classList.remove('streaming');
             contentEl.innerHTML = `<div class="error-inline">${escapeHTML(event.message)}</div>`;
           }
         } catch {
@@ -595,6 +687,11 @@ async function handleSend() {
     await fetchSessions(sessionSearchInput.value);
     fetchTelemetry();
   } catch (err) {
+    if (renderRafId !== null) {
+      cancelAnimationFrame(renderRafId);
+      renderRafId = null;
+    }
+    contentEl.classList.remove('streaming');
     if (err && err.name === 'AbortError') {
       return;
     }
@@ -870,13 +967,15 @@ async function loadSessionHistory(sess) {
       if (deleteActiveChatBtn) deleteActiveChatBtn.hidden = false;
       entries.forEach((entry) => {
         renderUserMessage(entry.message);
-        const { contentEl } = createAssistantBubble({
+        const { contentEl, copyResponseBtn } = createAssistantBubble({
           initialProvider: entry.provider || 'Nova',
           initialLatency: entry.latency_ms ?? null,
           isStatic: true,
         });
-        contentEl.innerHTML = sanitizeMarkdown(entry.response || '');
+        const responseText = entry.response || '';
+        contentEl.innerHTML = sanitizeMarkdown(responseText);
         enhanceCodeBlocks(contentEl);
+        wireCopyResponseButton(copyResponseBtn, () => responseText);
       });
     }
 

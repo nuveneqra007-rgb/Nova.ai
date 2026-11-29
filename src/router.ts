@@ -1,16 +1,17 @@
+import { GoogleGenAI, ThinkingLevel, type Content, type Part } from '@google/genai';
 import Groq from 'groq-sdk';
 import type { HistoryEntry } from './memory.ts';
 import { telemetry } from './telemetry.ts';
+import {
+  classifyPrompt,
+  buildSystemInstruction,
+  type PromptClassification,
+} from './context.ts';
 
-const SYSTEM_PROMPT = `Eres "Nova", un motor de inteligencia multi-proveedor avanzado.
-REGLAS:
-1. Responde de forma directa, analítica y sin relleno superfluo.
-2. Si generas código, entrega siempre código COMPLETO, ejecutable, con comentarios mínimos y OBLIGATORIAMENTE un bloque final:
-\`\`\`text
-// CÓMO PROBARLO
-// [Instrucciones precisas de ejecución paso a paso]
-\`\`\`
-3. Mantén un formato Markdown limpio con tablas y listas cuando aporte claridad.`;
+export interface GroundingSource {
+  title: string;
+  uri: string;
+}
 
 export interface RouterEvent {
   type: 'connecting' | 'chunk' | 'failover' | 'error' | 'done';
@@ -25,9 +26,22 @@ export interface RouterEvent {
   latency_ms?: number;
   failover_note?: string;
   full_text?: string;
+  sources?: GroundingSource[];
+  intent?: string;
 }
 
 const SAFE_IMAGE_DATA_URL = /^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,([A-Za-z0-9+/=]+)$/;
+
+const DEPRECATED_GEMINI_MODELS = new Set([
+  'gemini-1.5-flash',
+  'gemini-1.5-flash-8b',
+  'gemini-1.5-pro',
+  'gemini-pro',
+  'gemini-2.0-flash',
+  'gemini-2.0-flash-lite-preview-02-05',
+  'gemini-2.0-pro',
+  'gemini-2.0-flash-thinking',
+]);
 
 function parseDataUrl(dataUrl: string): { mimeType: string; data: string } | null {
   const match = dataUrl.match(SAFE_IMAGE_DATA_URL);
@@ -74,49 +88,58 @@ function extractErrorMessage(raw: unknown): string {
   return clean.length > 70 ? `${clean.slice(0, 67)}…` : clean;
 }
 
-// ── Google AI Studio (Direct REST v1beta SSE con Multi-Model Fallback) ────────
+function isValidGeminiModel(model: string): boolean {
+  if (!model) return false;
+  if (DEPRECATED_GEMINI_MODELS.has(model.toLowerCase())) return false;
+  return true;
+}
 
-async function* callGemini(
-  prompt: string,
-  history: HistoryEntry[] = [],
-  images: string[] | null = null,
-  signal?: AbortSignal
-): AsyncGenerator<string, void, unknown> {
+// ── Google AI Studio (@google/genai SDK + Live Search Grounding) ─────────────
+
+async function* callGemini(params: {
+  prompt: string;
+  history: HistoryEntry[];
+  images: string[] | null;
+  systemInstruction: string;
+  classification: PromptClassification;
+  mode: string;
+  sourcesOut: GroundingSource[];
+  signal?: AbortSignal;
+}): AsyncGenerator<string, void, unknown> {
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY no configurada');
   }
 
+  const { prompt, history, images, systemInstruction, classification, mode, sourcesOut, signal } = params;
+
+  const ai = new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+
   const configuredModel = (process.env.GEMINI_MODEL || '').trim();
-  // Cadena completa de modelos de Google AI Studio en orden de prioridad:
   const candidateModels = Array.from(
     new Set(
       [
-        configuredModel,
-        'gemini-3-flash-preview',
-        'gemini-2.5-flash',
-        'gemini-2.5-flash-lite',
-        'gemini-2.5-pro',
-        'gemini-2.0-flash',
-        'gemini-2.0-flash-lite-preview-02-05',
-        'gemini-1.5-flash',
-        'gemini-1.5-flash-8b',
-        'gemini-1.5-pro',
+        isValidGeminiModel(configuredModel) ? configuredModel : '',
+        'gemini-4-hydrogen',
+        'gemini-3.1-flash-lite',
       ].filter(Boolean)
     )
   );
 
-  const contents: Array<{
-    role: 'user' | 'model';
-    parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }>;
-  }> = [];
-
+  const contents: Content[] = [];
   for (const h of history) {
     contents.push({ role: 'user', parts: [{ text: h.message }] });
     contents.push({ role: 'model', parts: [{ text: h.response }] });
   }
 
-  const userParts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> = [];
+  const userParts: Part[] = [];
   if (images && images.length > 0) {
     for (const img of images.slice(0, 3)) {
       const parsed = parseDataUrl(img);
@@ -130,81 +153,53 @@ async function* callGemini(
 
   let lastError: string | null = null;
   let streamedAny = false;
+  const seenUris = new Set<string>();
 
   for (const modelName of candidateModels) {
     if (signal?.aborted) break;
     const { controller, cleanup } = createLinkedController(35000, signal);
-    try {
-      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:streamGenerateContent?alt=sse`;
 
-      const response = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey,
+    try {
+      const thinkingLevel =
+        mode === 'reasoning' && modelName.startsWith('gemini-4-')
+          ? ThinkingLevel.MEDIUM
+          : ThinkingLevel.LOW;
+
+      const useSearch = classification.requiresLiveSearch && classification.intent === 'text';
+
+      const responseStream = await ai.models.generateContentStream({
+        model: modelName,
+        contents,
+        config: {
+          systemInstruction,
+          thinkingConfig: { thinkingLevel },
+          ...(useSearch ? { tools: [{ googleSearch: {} }] } : {}),
+          abortSignal: controller.signal,
         },
-        body: JSON.stringify({
-          contents,
-          systemInstruction: {
-            parts: [{ text: SYSTEM_PROMPT }],
-          },
-          generationConfig: {
-            temperature: 0.7,
-          },
-        }),
-        signal: controller.signal,
       });
 
-      if (!response.ok || !response.body) {
-        const errBody = await response.text().catch(() => '');
-        let cleanReason = `HTTP ${response.status}`;
-        try {
-          const errObj = JSON.parse(errBody);
-          const detail = errObj?.[0]?.error?.message || errObj?.error?.message;
-          if (detail) cleanReason = `${cleanReason}: ${detail}`;
-        } catch {
-          if (errBody) cleanReason = `${cleanReason}: ${errBody.slice(0, 60)}`;
-        }
-        lastError = `${modelName} [${cleanReason}]`;
-        continue;
-      }
+      for await (const chunk of responseStream) {
+        if (signal?.aborted) break;
 
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() ?? '';
-
-        for (const rawLine of lines) {
-          const line = rawLine.trim();
-          if (!line.startsWith('data: ')) continue;
-          const dataStr = line.slice(6).trim();
-          if (dataStr === '[DONE]') break;
-          try {
-            const data = JSON.parse(dataStr) as {
-              candidates?: Array<{
-                content?: {
-                  parts?: Array<{ text?: string }>;
-                };
-              }>;
-            };
-            const parts = data?.candidates?.[0]?.content?.parts || [];
-            for (const part of parts) {
-              const text = part?.text || '';
-              if (text) {
-                streamedAny = true;
-                yield text;
-              }
+        const groundingChunks = chunk.candidates?.[0]?.groundingMetadata?.groundingChunks;
+        if (Array.isArray(groundingChunks)) {
+          for (const gc of groundingChunks) {
+            const uri = gc?.web?.uri;
+            const title = gc?.web?.title;
+            if (uri && !seenUris.has(uri) && /^https?:\/\//i.test(uri)) {
+              seenUris.add(uri);
+              sourcesOut.push({
+                title: (title || new URL(uri).hostname).slice(0, 80),
+                uri,
+              });
             }
-          } catch {
-            continue;
           }
+        }
+
+        const text = chunk.text || '';
+        if (text) {
+          streamedAny = true;
+          yield text;
         }
       }
 
@@ -225,19 +220,26 @@ async function* callGemini(
 
 // ── Groq (Ultra-Fast Inference & Vision) ──────────────────────────────────────
 
-async function* callGroq(
-  prompt: string,
-  history: HistoryEntry[] = [],
-  images: string[] | null = null,
-  signal?: AbortSignal
-): AsyncGenerator<string, void, unknown> {
+async function* callGroq(params: {
+  prompt: string;
+  history: HistoryEntry[];
+  images: string[] | null;
+  systemInstruction: string;
+  classification: PromptClassification;
+  signal?: AbortSignal;
+}): AsyncGenerator<string, void, unknown> {
   const apiKey = (process.env.GROQ_API_KEY || '').trim();
   if (!apiKey) {
     throw new Error('GROQ_API_KEY no configurada');
   }
 
+  const { prompt, history, images, systemInstruction, classification, signal } = params;
   const client = new Groq({ apiKey });
-  const maxTokens = Number(process.env.GROQ_MAX_TOKENS) || 2000;
+  const envMaxTokens = Number(process.env.GROQ_MAX_TOKENS) || 2000;
+  const maxTokens =
+    classification.intent === 'code'
+      ? Math.min(envMaxTokens, 2000)
+      : Math.min(envMaxTokens, 550);
 
   type GroqMessage =
     | { role: 'system' | 'assistant'; content: string }
@@ -248,7 +250,7 @@ async function* callGroq(
           | Array<{ type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }>;
       };
 
-  const messages: GroqMessage[] = [{ role: 'system', content: SYSTEM_PROMPT }];
+  const messages: GroqMessage[] = [{ role: 'system', content: systemInstruction }];
   for (const h of history) {
     messages.push({ role: 'user', content: h.message });
     messages.push({ role: 'assistant', content: h.response });
@@ -305,7 +307,7 @@ async function* callGroq(
         {
           model: modelName,
           messages: messages as Parameters<typeof client.chat.completions.create>[0]['messages'],
-          temperature: 0.7,
+          temperature: classification.intent === 'code' ? 0.35 : 0.6,
           max_tokens: maxTokens,
           stream: true,
         },
@@ -371,16 +373,21 @@ async function getLiveOpenRouterFreeModels(): Promise<string[]> {
   return cachedOpenRouterFreeModels;
 }
 
-async function* callOpenRouter(
-  prompt: string,
-  options: { modelName?: string; history?: HistoryEntry[]; isCode?: boolean; signal?: AbortSignal } = {}
-): AsyncGenerator<string, void, unknown> {
+async function* callOpenRouter(params: {
+  prompt: string;
+  modelName?: string;
+  history: HistoryEntry[];
+  systemInstruction: string;
+  classification: PromptClassification;
+  signal?: AbortSignal;
+}): AsyncGenerator<string, void, unknown> {
   const apiKey = (process.env.OPENROUTER_API_KEY || '').trim();
   if (!apiKey) {
     throw new Error('OPENROUTER_API_KEY no configurada');
   }
 
-  const { modelName, history = [], isCode = false, signal } = options;
+  const { prompt, modelName, history, systemInstruction, classification, signal } = params;
+  const isCode = classification.intent === 'code';
   const liveFree = await getLiveOpenRouterFreeModels();
 
   let candidateModels: string[];
@@ -426,7 +433,7 @@ async function* callOpenRouter(
   }
 
   const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
-    { role: 'system', content: SYSTEM_PROMPT },
+    { role: 'system', content: systemInstruction },
   ];
   for (const h of history) {
     messages.push({ role: 'user', content: h.message });
@@ -453,7 +460,8 @@ async function* callOpenRouter(
           model: chosenModel,
           messages,
           stream: true,
-          temperature: isCode ? 0.6 : 0.7,
+          temperature: isCode ? 0.35 : 0.6,
+          max_tokens: isCode ? 2000 : 550,
         }),
         signal: controller.signal,
       });
@@ -539,33 +547,147 @@ export async function* routeAndStream(params: {
   const failoverLog: Array<{ from_provider: string; error: string; latency_ms: number }> = [];
   const startTime = Date.now();
 
+  const hasImages = Boolean(images && images.length > 0);
+  const classification = classifyPrompt({ prompt, mode, hasImages });
+  const systemInstruction = buildSystemInstruction(classification);
+  const collectedSources: GroundingSource[] = [];
+
   type ChainEntry = [string, () => AsyncGenerator<string, void, unknown>];
   let chain: ChainEntry[];
 
-  if (images && images.length > 0) {
+  if (hasImages) {
     chain = [
-      ['Groq Vision', () => callGroq(prompt, history, images, signal)],
-      ['Google AI Studio', () => callGemini(prompt, history, images, signal)],
-      ['OpenRouter Vision', () => callOpenRouter(prompt, { modelName: 'openrouter/free', history, signal })],
+      [
+        'Google AI Studio',
+        () =>
+          callGemini({
+            prompt,
+            history,
+            images,
+            systemInstruction,
+            classification,
+            mode,
+            sourcesOut: collectedSources,
+            signal,
+          }),
+      ],
+      [
+        'Groq Vision',
+        () => callGroq({ prompt, history, images, systemInstruction, classification, signal }),
+      ],
+      [
+        'OpenRouter Vision',
+        () =>
+          callOpenRouter({
+            prompt,
+            modelName: 'openrouter/free',
+            history,
+            systemInstruction,
+            classification,
+            signal,
+          }),
+      ],
+    ];
+  } else if (classification.requiresLiveSearch && mode !== 'speed') {
+    // Priorizar Google AI Studio cuando la consulta requiere búsqueda web 2025-2026 en vivo
+    chain = [
+      [
+        'Google AI Studio',
+        () =>
+          callGemini({
+            prompt,
+            history,
+            images: null,
+            systemInstruction,
+            classification,
+            mode,
+            sourcesOut: collectedSources,
+            signal,
+          }),
+      ],
+      [
+        'Groq',
+        () => callGroq({ prompt, history, images: null, systemInstruction, classification, signal }),
+      ],
+      [
+        'OpenRouter',
+        () => callOpenRouter({ prompt, history, systemInstruction, classification, signal }),
+      ],
     ];
   } else if (mode === 'code') {
     chain = [
-      ['Google AI Studio', () => callGemini(prompt, history, null, signal)],
-      ['OpenRouter Code', () => callOpenRouter(prompt, { isCode: true, history, signal })],
-      ['Groq', () => callGroq(prompt, history, null, signal)],
+      [
+        'Google AI Studio',
+        () =>
+          callGemini({
+            prompt,
+            history,
+            images: null,
+            systemInstruction,
+            classification,
+            mode,
+            sourcesOut: collectedSources,
+            signal,
+          }),
+      ],
+      [
+        'OpenRouter Code',
+        () => callOpenRouter({ prompt, history, systemInstruction, classification, signal }),
+      ],
+      [
+        'Groq',
+        () => callGroq({ prompt, history, images: null, systemInstruction, classification, signal }),
+      ],
     ];
   } else if (mode === 'speed') {
     chain = [
-      ['Groq', () => callGroq(prompt, history, null, signal)],
-      ['Google AI Studio', () => callGemini(prompt, history, null, signal)],
-      ['OpenRouter', () => callOpenRouter(prompt, { isCode: false, history, signal })],
+      [
+        'Groq',
+        () => callGroq({ prompt, history, images: null, systemInstruction, classification, signal }),
+      ],
+      [
+        'Google AI Studio',
+        () =>
+          callGemini({
+            prompt,
+            history,
+            images: null,
+            systemInstruction,
+            classification,
+            mode,
+            sourcesOut: collectedSources,
+            signal,
+          }),
+      ],
+      [
+        'OpenRouter',
+        () => callOpenRouter({ prompt, history, systemInstruction, classification, signal }),
+      ],
     ];
   } else {
-    // Mode 'auto' or 'reasoning': Google AI Studio -> Groq -> OpenRouter
     chain = [
-      ['Google AI Studio', () => callGemini(prompt, history, null, signal)],
-      ['Groq', () => callGroq(prompt, history, null, signal)],
-      ['OpenRouter', () => callOpenRouter(prompt, { isCode: false, history, signal })],
+      [
+        'Google AI Studio',
+        () =>
+          callGemini({
+            prompt,
+            history,
+            images: null,
+            systemInstruction,
+            classification,
+            mode,
+            sourcesOut: collectedSources,
+            signal,
+          }),
+      ],
+      [
+        'Groq',
+        () => callGroq({ prompt, history, images: null, systemInstruction, classification, signal }),
+      ],
+      [
+        'OpenRouter',
+        () => callOpenRouter({ prompt, history, systemInstruction, classification, signal }),
+      ],
     ];
   }
 
@@ -653,6 +775,8 @@ export async function* routeAndStream(params: {
       latency_ms: Math.round(totalLatencyMs * 10) / 10,
       failover_note: failoverNote,
       full_text: fullResponseText,
+      intent: classification.intent,
+      ...(collectedSources.length > 0 ? { sources: collectedSources.slice(0, 5) } : {}),
     };
   }
 }
