@@ -79,6 +79,25 @@
         <div class="history-list" id="history-list" role="list"></div>
       </div>
 
+      <div class="sidebar-memory-bar">
+        <button
+          class="memory-open-btn"
+          id="memory-open-btn"
+          type="button"
+          aria-haspopup="dialog"
+          aria-controls="knowledge-modal"
+        >
+          <span class="memory-open-label">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 2a7 7 0 0 1 7 7c0 2.38-1.19 4.47-3 5.74V17a2 2 0 0 1-2 2h-4a2 2 0 0 1-2-2v-2.26C6.19 13.47 5 11.38 5 9a7 7 0 0 1 7-7z"/>
+              <line x1="9" y1="22" x2="15" y2="22"/>
+            </svg>
+            <span>Memoria aprendida</span>
+          </span>
+          <span class="memory-count-num" id="memory-count-num">0</span>
+        </button>
+      </div>
+
       <div class="sidebar-footer">
         <span>Nova AI</span>
         <span>Multi-Router</span>
@@ -270,6 +289,72 @@
         </section>
       </div>
     </aside>
+
+    <!-- ── Modal Discreto: Gestor de Memoria Aprendida ───────────────────── -->
+    <div class="knowledge-modal-backdrop" id="knowledge-modal-backdrop" hidden>
+      <div
+        class="knowledge-modal"
+        id="knowledge-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="knowledge-modal-title"
+      >
+        <div class="knowledge-modal-header">
+          <div class="knowledge-modal-heading">
+            <h2 class="knowledge-modal-title" id="knowledge-modal-title">Memoria aprendida</h2>
+            <span class="knowledge-summary-meta" id="knowledge-summary-meta">0 hechos vigentes</span>
+          </div>
+          <button
+            class="icon-btn"
+            id="knowledge-close-btn"
+            type="button"
+            aria-label="Cerrar gestor de memoria"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+
+        <div class="knowledge-capacity-warning" id="knowledge-capacity-warning" role="status" hidden></div>
+
+        <div class="knowledge-controls">
+          <div class="knowledge-search-wrap">
+            <svg class="search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="7"/>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"/>
+            </svg>
+            <label class="sr-only" for="knowledge-search-input">Buscar en memoria aprendida</label>
+            <input
+              type="search"
+              class="knowledge-search-input"
+              id="knowledge-search-input"
+              placeholder="Buscar hechos, temas o palabras clave..."
+              autocomplete="off"
+            >
+          </div>
+
+          <div class="knowledge-tabs" id="knowledge-tabs" role="tablist" aria-label="Filtrar memoria aprendida">
+            <button type="button" role="tab" class="knowledge-tab active" data-filter="all" aria-selected="true">Todo</button>
+            <button type="button" role="tab" class="knowledge-tab" data-filter="web_verified" aria-selected="false">Verificado web</button>
+            <button type="button" role="tab" class="knowledge-tab" data-filter="user_correction" aria-selected="false">Tus correcciones</button>
+            <button type="button" role="tab" class="knowledge-tab" data-filter="disputed" aria-selected="false">En disputa</button>
+          </div>
+        </div>
+
+        <div class="knowledge-list" id="knowledge-list" role="region" aria-live="polite"></div>
+
+        <div class="knowledge-modal-footer">
+          <span class="knowledge-budget-meta" id="knowledge-budget-meta">Consultas web hoy: 0/10</span>
+          <div class="knowledge-clear-group" id="knowledge-clear-group">
+            <button class="knowledge-clear-btn" id="knowledge-clear-btn" type="button">Limpiar memoria</button>
+            <div class="knowledge-clear-confirm" id="knowledge-clear-confirm" hidden>
+              <span class="knowledge-clear-prompt">¿Borrar tus correcciones?</span>
+              <button class="knowledge-confirm-yes-btn" id="knowledge-clear-yes-btn" type="button">Confirmar</button>
+              <button class="knowledge-confirm-no-btn" id="knowledge-clear-no-btn" type="button">Cancelar</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
 
   </div>
 

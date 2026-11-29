@@ -15,6 +15,7 @@ import {
 } from './src/memory.ts';
 import { routeAndStream } from './src/router.ts';
 import { isValidTimeZone } from './src/context.ts';
+import { getKnowledgeStore, initKnowledgeDb } from './src/knowledge.ts';
 import { telemetry } from './src/telemetry.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -382,6 +383,8 @@ apiRouter.post('/chat', async (req, res) => {
       images,
       timezone,
       locale,
+      userId,
+      isAuthenticated: false,
       signal: abortController.signal,
     })) {
       if (abortController.signal.aborted) break;
@@ -415,6 +418,68 @@ apiRouter.post('/chat', async (req, res) => {
   }
 });
 
+// ── Memoria Evolutiva API (/api/knowledge) ───────────────────────────────────
+
+apiRouter.get('/knowledge', (req, res) => {
+  const userId = resolveAuthenticatedUser(req, res);
+  const store = getKnowledgeStore();
+  store.scheduleUserHydration(userId);
+  const rawFilter = typeof req.query.filter === 'string' ? req.query.filter : 'all';
+  const allowedFilters = new Set(['all', 'web_verified', 'user_correction', 'disputed']);
+  const filter = allowedFilters.has(rawFilter)
+    ? (rawFilter as 'all' | 'web_verified' | 'user_correction' | 'disputed')
+    : 'all';
+  const query = typeof req.query.q === 'string' ? req.query.q.slice(0, 100) : '';
+  const data = store.listKnowledge({
+    userId,
+    isAuthenticated: false,
+    filter,
+    query,
+  });
+  res.json(data);
+});
+
+apiRouter.post('/knowledge/:id/resolve', async (req, res) => {
+  const userId = resolveAuthenticatedUser(req, res);
+  const entryId = (req.params.id || '').trim();
+  if (!entryId || !isValidId(entryId)) {
+    res.status(400).json({ detail: 'id de conocimiento inválido' });
+    return;
+  }
+  const action = (req.body as { action?: unknown })?.action;
+  if (action !== 'confirm_user' && action !== 'accept_web') {
+    res.status(400).json({ detail: 'action debe ser confirm_user o accept_web' });
+    return;
+  }
+  const updated = await getKnowledgeStore().resolveDispute(userId, entryId, action);
+  if (!updated) {
+    res.status(404).json({ detail: 'Entrada no encontrada' });
+    return;
+  }
+  res.json({ success: true, entry: updated });
+});
+
+apiRouter.delete('/knowledge/:id', (req, res) => {
+  const userId = resolveAuthenticatedUser(req, res);
+  const entryId = (req.params.id || '').trim();
+  if (!entryId || !isValidId(entryId)) {
+    res.status(400).json({ detail: 'id de conocimiento inválido' });
+    return;
+  }
+  const deleted = getKnowledgeStore().deleteEntry(userId, entryId);
+  if (!deleted) {
+    res.status(404).json({ detail: 'Entrada no encontrada' });
+    return;
+  }
+  res.json({ success: true, id: entryId });
+});
+
+apiRouter.delete('/knowledge', (req, res) => {
+  const userId = resolveAuthenticatedUser(req, res);
+  const removedCount = getKnowledgeStore().clearUserEntries(userId);
+  res.json({ success: true, removed_count: removedCount });
+});
+
 // Montar API únicamente bajo /api
 app.use('/api', apiRouter);
 
@@ -433,6 +498,7 @@ app.get('/', (_req, res) => {
 });
 
 initDb();
+initKnowledgeDb();
 
 if (!process.env.VERCEL) {
   app.listen(PORT, HOST, () => {

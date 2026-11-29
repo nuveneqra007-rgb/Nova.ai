@@ -7,7 +7,13 @@
     "dev": "tsx watch server.ts",
     "build": "tsc --noEmit && mkdir -p public && cp -r frontend/* public/",
     "start": "node server.ts",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test:critical": "tsx --test src/critical.test.ts src/knowledge.test.ts",
+    "test:ping:embed": "node test/embedding-ping.test.js",
+    "test:ping:gemini": "node test/gemini-chat-fallback.test.js",
+    "test:ping:openrouter": "node test/openrouter-ping.test.js",
+    "eval:critical": "node eval.js",
+    "eval:live": "node eval.js --live"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",
