@@ -632,7 +632,11 @@ async function handleSend() {
         try {
           const event = JSON.parse(line.slice(6));
 
-          if (event.type === 'connecting') {
+          if (event.type === 'researching') {
+            providerEl.className = 'routing-provider researching';
+            providerEl.textContent = 'Investigando en la web…';
+            latencyEl.textContent = '';
+          } else if (event.type === 'connecting') {
             providerEl.className = `routing-provider ${getProviderClass(event.provider)}`;
             providerEl.textContent = `Conectando · ${event.provider}`;
             latencyEl.textContent = '';

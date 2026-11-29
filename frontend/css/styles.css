@@ -820,6 +820,7 @@ html, body {
 .routing-provider.gemini { color: var(--accent-gemini); }
 .routing-provider.groq { color: var(--accent-groq); }
 .routing-provider.openrouter { color: var(--accent-router); }
+.routing-provider.researching { color: var(--accent-gemini); }
 .routing-provider.failover { color: var(--status-warn); }
 
 .routing-latency {

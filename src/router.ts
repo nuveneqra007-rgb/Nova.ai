@@ -15,7 +15,7 @@ export interface GroundingSource {
 }
 
 export interface RouterEvent {
-  type: 'connecting' | 'chunk' | 'failover' | 'error' | 'done';
+  type: 'researching' | 'connecting' | 'chunk' | 'failover' | 'error' | 'done';
   provider?: string;
   text?: string;
   from_provider?: string;
@@ -164,7 +164,22 @@ async function* callGemini(params: {
 
   let lastError: string | null = null;
   let streamedAny = false;
-  const seenUris = new Set<string>();
+  const seenUris = new Set<string>(sourcesOut.map((s) => s.uri));
+
+  let webBlock = '';
+  if (classification.requiresLiveSearch && classification.intent === 'text') {
+    const webCtx = await getWebFallback();
+    if (webCtx) {
+      webBlock = webCtx.contextBlock;
+      for (const s of webCtx.sources) {
+        if (!seenUris.has(s.uri)) {
+          seenUris.add(s.uri);
+          sourcesOut.push(s);
+        }
+      }
+    }
+  }
+  const systemInstruction = buildSystemInstruction(classification, webBlock);
 
   for (const modelName of candidateModels) {
     if (signal?.aborted) break;
@@ -175,20 +190,6 @@ async function* callGemini(params: {
         classification.requiresLiveSearch &&
         classification.intent === 'text' &&
         supportsGoogleSearch(modelName);
-
-      let systemInstruction = buildSystemInstruction(classification);
-      if (classification.requiresLiveSearch && !wantNativeSearch) {
-        const webCtx = await getWebFallback();
-        if (webCtx) {
-          systemInstruction = buildSystemInstruction(classification, webCtx.contextBlock);
-          for (const s of webCtx.sources) {
-            if (!seenUris.has(s.uri)) {
-              seenUris.add(s.uri);
-              sourcesOut.push(s);
-            }
-          }
-        }
-      }
 
       const thinkingLevel =
         mode === 'reasoning' && modelName.startsWith('gemini-4-')
@@ -847,6 +848,11 @@ export async function* routeAndStream(params: {
   let activeProvider: string | null = null;
   let streamSuccessful = false;
   let fullResponseText = '';
+
+  if (classification.requiresLiveSearch && classification.intent === 'text' && !signal?.aborted) {
+    yield { type: 'researching' };
+    await getWebFallback();
+  }
 
   for (let i = 0; i < chain.length; i++) {
     if (signal?.aborted) break;

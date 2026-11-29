@@ -7,7 +7,6 @@ export interface LiveWebContext {
 
 const STOP_WORDS = new Set([
   'nova',
-  'ai',
   'hola',
   'oye',
   'sabes',
@@ -62,16 +61,55 @@ const STOP_WORDS = new Set([
   'nueva',
   'mente',
   'nuevamente',
+  'actualmente',
   'what',
   'which',
   'who',
   'the',
   'is',
   'are',
-  'latest',
   'right',
   'now',
+  'please',
+  'tell',
 ]);
+
+const ES_TO_EN_TERMS: Record<string, string> = {
+  modelo: 'model',
+  modelos: 'models',
+  fuerte: 'strongest latest',
+  potente: 'most powerful latest',
+  mejor: 'best latest',
+  mejores: 'best latest',
+  ultimo: 'latest',
+  último: 'latest',
+  ultimos: 'latest',
+  últimos: 'latest',
+  avances: 'breakthroughs',
+  novedades: 'news updates',
+  noticias: 'news',
+  ia: 'AI',
+  ai: 'AI',
+  jefe: 'CEO',
+  director: 'CEO',
+  presidente: 'CEO',
+  empresa: 'company',
+  compania: 'company',
+  compañía: 'company',
+  reincorporo: 'returned CEO',
+  reincorporó: 'returned CEO',
+  volvio: 'returned',
+  volvió: 'returned',
+  renuncio: 'resigned',
+  renunció: 'resigned',
+  lanzamiento: 'launch release',
+  lanzo: 'released',
+  lanzó: 'released',
+  nuevo: 'new',
+  reciente: 'recent',
+  recientes: 'recent',
+  claude: 'Claude Anthropic',
+};
 
 function decodeXmlEntities(text: string): string {
   return text
@@ -84,28 +122,53 @@ function decodeXmlEntities(text: string): string {
     .trim();
 }
 
-function buildSearchQuery(prompt: string): string {
-  const cleaned = prompt
+function buildQueries(prompt: string): { esQuery: string; enQuery: string } {
+  const tokens = prompt
     .replace(/[¿?¡!.,;:()"']/g, ' ')
     .split(/\s+/)
     .map((w) => w.trim())
     .filter((w) => w.length > 1 && !STOP_WORDS.has(w.toLowerCase()));
 
-  if (cleaned.length === 0) {
-    return prompt.slice(0, 80).trim();
+  const baseTokens = tokens.length > 0 ? tokens.slice(0, 8) : [prompt.slice(0, 60).trim()];
+  const hasYear = baseTokens.some((t) => /^202[5-7]$/.test(t));
+  const currentYear = String(new Date().getUTCFullYear());
+
+  const esQuery = hasYear ? baseTokens.join(' ') : `${baseTokens.join(' ')} ${currentYear}`;
+
+  const enTokens = new Set<string>();
+  for (const tok of baseTokens) {
+    const mapped = ES_TO_EN_TERMS[tok.toLowerCase()];
+    if (mapped) {
+      for (const m of mapped.split(' ')) enTokens.add(m);
+    } else {
+      enTokens.add(tok);
+    }
   }
-  return cleaned.slice(0, 8).join(' ');
+  if (!hasYear) enTokens.add(currentYear);
+  const enQuery = Array.from(enTokens).slice(0, 10).join(' ');
+
+  return { esQuery, enQuery };
 }
 
 interface NewsItem {
   title: string;
   uri: string;
   pubDate: string;
+  timestamp: number;
 }
 
-async function fetchGoogleNewsRss(query: string, lang: 'es' | 'en', signal?: AbortSignal): Promise<NewsItem[]> {
+function formatShortDate(ts: number, fallback: string): string {
+  if (!Number.isFinite(ts) || ts <= 0) return fallback || 'Reciente';
+  return new Date(ts).toISOString().slice(0, 10);
+}
+
+async function fetchGoogleNewsRss(
+  query: string,
+  lang: 'es' | 'en',
+  signal?: AbortSignal
+): Promise<NewsItem[]> {
   const hl = lang === 'es' ? 'es-419' : 'en-US';
-  const gl = lang === 'es' ? 'US' : 'US';
+  const gl = 'US';
   const ceid = lang === 'es' ? 'US:es-419' : 'US:en';
   const url = `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=${hl}&gl=${gl}&ceid=${ceid}`;
 
@@ -115,7 +178,7 @@ async function fetchGoogleNewsRss(query: string, lang: 'es' | 'en', signal?: Abo
     if (signal.aborted) return [];
     signal.addEventListener('abort', onParentAbort, { once: true });
   }
-  const timer = setTimeout(() => controller.abort(), 3000);
+  const timer = setTimeout(() => controller.abort(), 3200);
 
   try {
     const res = await fetch(url, {
@@ -134,10 +197,16 @@ async function fetchGoogleNewsRss(query: string, lang: 'es' | 'en', signal?: Abo
       const title = decodeXmlEntities(titleMatch?.[1] || '');
       const uri = decodeXmlEntities(linkMatch?.[1] || '');
       const pubDate = decodeXmlEntities(dateMatch?.[1] || '');
+      const parsedTs = pubDate ? Date.parse(pubDate) : 0;
       if (title && /^https?:\/\//i.test(uri)) {
-        items.push({ title, uri, pubDate });
+        items.push({
+          title,
+          uri,
+          pubDate,
+          timestamp: Number.isFinite(parsedTs) ? parsedTs : 0,
+        });
       }
-      if (items.length >= 5) break;
+      if (items.length >= 6) break;
     }
     return items;
   } catch {
@@ -152,34 +221,36 @@ export async function fetchLiveWebContext(
   prompt: string,
   signal?: AbortSignal
 ): Promise<LiveWebContext | null> {
-  const query = buildSearchQuery(prompt);
-  if (!query) return null;
+  const { esQuery, enQuery } = buildQueries(prompt);
+  if (!esQuery && !enQuery) return null;
 
-  // Consultar Google News RSS en inglés y español en paralelo para máxima cobertura global y reciente
   const [enItems, esItems] = await Promise.all([
-    fetchGoogleNewsRss(query, 'en', signal),
-    fetchGoogleNewsRss(query, 'es', signal),
+    fetchGoogleNewsRss(enQuery, 'en', signal),
+    fetchGoogleNewsRss(esQuery, 'es', signal),
   ]);
 
-  const combined: NewsItem[] = [];
+  const deduped: NewsItem[] = [];
   const seenTitles = new Set<string>();
-  for (const item of [...esItems, ...enItems]) {
+  for (const item of [...enItems, ...esItems]) {
     const norm = item.title.toLowerCase();
     if (seenTitles.has(norm)) continue;
     seenTitles.add(norm);
-    combined.push(item);
-    if (combined.length >= 6) break;
+    deduped.push(item);
   }
 
-  if (combined.length === 0) return null;
+  if (deduped.length === 0) return null;
 
-  const lines = combined.map(
-    (item, idx) => `${idx + 1}. [${item.pubDate || 'Reciente'}] ${item.title}`
+  // Ordenar por fecha de publicación más reciente primero
+  deduped.sort((a, b) => b.timestamp - a.timestamp);
+  const freshest = deduped.slice(0, 7);
+
+  const lines = freshest.map(
+    (item, idx) => `${idx + 1}. [${formatShortDate(item.timestamp, item.pubDate)}] ${item.title}`
   );
 
   return {
-    contextBlock: `\n\nCONTEXTO WEB EN VIVO (titulares verificados a fecha actual):\n${lines.join('\n')}`,
-    sources: combined.slice(0, 5).map((item) => ({
+    contextBlock: `\n\nINVESTIGACIÓN WEB EN VIVO (resultados ordenados del más reciente al anterior):\n${lines.join('\n')}`,
+    sources: freshest.slice(0, 5).map((item) => ({
       title: item.title.slice(0, 80),
       uri: item.uri,
     })),
