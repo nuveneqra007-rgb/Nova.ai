@@ -7,6 +7,7 @@ import {
   buildSystemInstruction,
   type PromptClassification,
 } from './context.ts';
+import { fetchLiveWebContext, type LiveWebContext } from './search.ts';
 
 export interface GroundingSource {
   title: string;
@@ -94,16 +95,24 @@ function isValidGeminiModel(model: string): boolean {
   return true;
 }
 
+function supportsThinkingLevel(modelName: string): boolean {
+  return modelName.startsWith('gemini-4-') || modelName.startsWith('gemini-3');
+}
+
+function supportsGoogleSearch(modelName: string): boolean {
+  return !modelName.includes('flash-lite');
+}
+
 // ── Google AI Studio (@google/genai SDK + Live Search Grounding) ─────────────
 
 async function* callGemini(params: {
   prompt: string;
   history: HistoryEntry[];
   images: string[] | null;
-  systemInstruction: string;
   classification: PromptClassification;
   mode: string;
   sourcesOut: GroundingSource[];
+  getWebFallback: () => Promise<LiveWebContext | null>;
   signal?: AbortSignal;
 }): AsyncGenerator<string, void, unknown> {
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
@@ -111,7 +120,7 @@ async function* callGemini(params: {
     throw new Error('GEMINI_API_KEY no configurada');
   }
 
-  const { prompt, history, images, systemInstruction, classification, mode, sourcesOut, signal } = params;
+  const { prompt, history, images, classification, mode, sourcesOut, getWebFallback, signal } = params;
 
   const ai = new GoogleGenAI({
     apiKey,
@@ -128,6 +137,8 @@ async function* callGemini(params: {
       [
         isValidGeminiModel(configuredModel) ? configuredModel : '',
         'gemini-4-hydrogen',
+        'gemini-3-flash-preview',
+        'gemini-2.5-flash',
         'gemini-3.1-flash-lite',
       ].filter(Boolean)
     )
@@ -157,25 +168,48 @@ async function* callGemini(params: {
 
   for (const modelName of candidateModels) {
     if (signal?.aborted) break;
-    const { controller, cleanup } = createLinkedController(35000, signal);
+    const { controller, cleanup } = createLinkedController(15000, signal);
 
     try {
+      const wantNativeSearch =
+        classification.requiresLiveSearch &&
+        classification.intent === 'text' &&
+        supportsGoogleSearch(modelName);
+
+      let systemInstruction = buildSystemInstruction(classification);
+      if (classification.requiresLiveSearch && !wantNativeSearch) {
+        const webCtx = await getWebFallback();
+        if (webCtx) {
+          systemInstruction = buildSystemInstruction(classification, webCtx.contextBlock);
+          for (const s of webCtx.sources) {
+            if (!seenUris.has(s.uri)) {
+              seenUris.add(s.uri);
+              sourcesOut.push(s);
+            }
+          }
+        }
+      }
+
       const thinkingLevel =
         mode === 'reasoning' && modelName.startsWith('gemini-4-')
           ? ThinkingLevel.MEDIUM
           : ThinkingLevel.LOW;
 
-      const useSearch = classification.requiresLiveSearch && classification.intent === 'text';
+      const config: Record<string, unknown> = {
+        systemInstruction,
+        abortSignal: controller.signal,
+      };
+      if (supportsThinkingLevel(modelName)) {
+        config.thinkingConfig = { thinkingLevel };
+      }
+      if (wantNativeSearch) {
+        config.tools = [{ googleSearch: {} }];
+      }
 
       const responseStream = await ai.models.generateContentStream({
         model: modelName,
         contents,
-        config: {
-          systemInstruction,
-          thinkingConfig: { thinkingLevel },
-          ...(useSearch ? { tools: [{ googleSearch: {} }] } : {}),
-          abortSignal: controller.signal,
-        },
+        config,
       });
 
       for await (const chunk of responseStream) {
@@ -208,6 +242,7 @@ async function* callGemini(params: {
       }
     } catch (err) {
       const parsedErr = extractErrorMessage(err);
+      console.warn(`[Gemini] Fallo en ${modelName}: ${parsedErr}`);
       lastError = `${modelName}: ${parsedErr}`;
       continue;
     } finally {
@@ -224,8 +259,9 @@ async function* callGroq(params: {
   prompt: string;
   history: HistoryEntry[];
   images: string[] | null;
-  systemInstruction: string;
   classification: PromptClassification;
+  sourcesOut: GroundingSource[];
+  getWebFallback: () => Promise<LiveWebContext | null>;
   signal?: AbortSignal;
 }): AsyncGenerator<string, void, unknown> {
   const apiKey = (process.env.GROQ_API_KEY || '').trim();
@@ -233,7 +269,23 @@ async function* callGroq(params: {
     throw new Error('GROQ_API_KEY no configurada');
   }
 
-  const { prompt, history, images, systemInstruction, classification, signal } = params;
+  const { prompt, history, images, classification, sourcesOut, getWebFallback, signal } = params;
+  let webBlock = '';
+  if (classification.requiresLiveSearch && classification.intent === 'text') {
+    const webCtx = await getWebFallback();
+    if (webCtx) {
+      webBlock = webCtx.contextBlock;
+      const seen = new Set(sourcesOut.map((s) => s.uri));
+      for (const s of webCtx.sources) {
+        if (!seen.has(s.uri)) {
+          seen.add(s.uri);
+          sourcesOut.push(s);
+        }
+      }
+    }
+  }
+  const systemInstruction = buildSystemInstruction(classification, webBlock);
+
   const client = new Groq({ apiKey });
   const envMaxTokens = Number(process.env.GROQ_MAX_TOKENS) || 2000;
   const maxTokens =
@@ -301,7 +353,7 @@ async function* callGroq(params: {
 
   for (const modelName of candidateModels) {
     if (signal?.aborted) break;
-    const { controller, cleanup } = createLinkedController(35000, signal);
+    const { controller, cleanup } = createLinkedController(20000, signal);
     try {
       const completion = await client.chat.completions.create(
         {
@@ -377,8 +429,9 @@ async function* callOpenRouter(params: {
   prompt: string;
   modelName?: string;
   history: HistoryEntry[];
-  systemInstruction: string;
   classification: PromptClassification;
+  sourcesOut: GroundingSource[];
+  getWebFallback: () => Promise<LiveWebContext | null>;
   signal?: AbortSignal;
 }): AsyncGenerator<string, void, unknown> {
   const apiKey = (process.env.OPENROUTER_API_KEY || '').trim();
@@ -386,7 +439,23 @@ async function* callOpenRouter(params: {
     throw new Error('OPENROUTER_API_KEY no configurada');
   }
 
-  const { prompt, modelName, history, systemInstruction, classification, signal } = params;
+  const { prompt, modelName, history, classification, sourcesOut, getWebFallback, signal } = params;
+  let webBlock = '';
+  if (classification.requiresLiveSearch && classification.intent === 'text') {
+    const webCtx = await getWebFallback();
+    if (webCtx) {
+      webBlock = webCtx.contextBlock;
+      const seen = new Set(sourcesOut.map((s) => s.uri));
+      for (const s of webCtx.sources) {
+        if (!seen.has(s.uri)) {
+          seen.add(s.uri);
+          sourcesOut.push(s);
+        }
+      }
+    }
+  }
+  const systemInstruction = buildSystemInstruction(classification, webBlock);
+
   const isCode = classification.intent === 'code';
   const liveFree = await getLiveOpenRouterFreeModels();
 
@@ -446,7 +515,7 @@ async function* callOpenRouter(params: {
 
   for (const chosenModel of candidateModels) {
     if (signal?.aborted) break;
-    const { controller, cleanup } = createLinkedController(35000, signal);
+    const { controller, cleanup } = createLinkedController(20000, signal);
     try {
       const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
         method: 'POST',
@@ -549,8 +618,15 @@ export async function* routeAndStream(params: {
 
   const hasImages = Boolean(images && images.length > 0);
   const classification = classifyPrompt({ prompt, mode, hasImages });
-  const systemInstruction = buildSystemInstruction(classification);
   const collectedSources: GroundingSource[] = [];
+
+  let webFallbackPromise: Promise<LiveWebContext | null> | null = null;
+  const getWebFallback = (): Promise<LiveWebContext | null> => {
+    if (!webFallbackPromise) {
+      webFallbackPromise = fetchLiveWebContext(prompt, signal);
+    }
+    return webFallbackPromise;
+  };
 
   type ChainEntry = [string, () => AsyncGenerator<string, void, unknown>];
   let chain: ChainEntry[];
@@ -564,16 +640,25 @@ export async function* routeAndStream(params: {
             prompt,
             history,
             images,
-            systemInstruction,
             classification,
             mode,
             sourcesOut: collectedSources,
+            getWebFallback,
             signal,
           }),
       ],
       [
         'Groq Vision',
-        () => callGroq({ prompt, history, images, systemInstruction, classification, signal }),
+        () =>
+          callGroq({
+            prompt,
+            history,
+            images,
+            classification,
+            sourcesOut: collectedSources,
+            getWebFallback,
+            signal,
+          }),
       ],
       [
         'OpenRouter Vision',
@@ -582,14 +667,14 @@ export async function* routeAndStream(params: {
             prompt,
             modelName: 'openrouter/free',
             history,
-            systemInstruction,
             classification,
+            sourcesOut: collectedSources,
+            getWebFallback,
             signal,
           }),
       ],
     ];
   } else if (classification.requiresLiveSearch && mode !== 'speed') {
-    // Priorizar Google AI Studio cuando la consulta requiere búsqueda web 2025-2026 en vivo
     chain = [
       [
         'Google AI Studio',
@@ -598,20 +683,37 @@ export async function* routeAndStream(params: {
             prompt,
             history,
             images: null,
-            systemInstruction,
             classification,
             mode,
             sourcesOut: collectedSources,
+            getWebFallback,
             signal,
           }),
       ],
       [
         'Groq',
-        () => callGroq({ prompt, history, images: null, systemInstruction, classification, signal }),
+        () =>
+          callGroq({
+            prompt,
+            history,
+            images: null,
+            classification,
+            sourcesOut: collectedSources,
+            getWebFallback,
+            signal,
+          }),
       ],
       [
         'OpenRouter',
-        () => callOpenRouter({ prompt, history, systemInstruction, classification, signal }),
+        () =>
+          callOpenRouter({
+            prompt,
+            history,
+            classification,
+            sourcesOut: collectedSources,
+            getWebFallback,
+            signal,
+          }),
       ],
     ];
   } else if (mode === 'code') {
@@ -623,27 +725,53 @@ export async function* routeAndStream(params: {
             prompt,
             history,
             images: null,
-            systemInstruction,
             classification,
             mode,
             sourcesOut: collectedSources,
+            getWebFallback,
             signal,
           }),
       ],
       [
         'OpenRouter Code',
-        () => callOpenRouter({ prompt, history, systemInstruction, classification, signal }),
+        () =>
+          callOpenRouter({
+            prompt,
+            history,
+            classification,
+            sourcesOut: collectedSources,
+            getWebFallback,
+            signal,
+          }),
       ],
       [
         'Groq',
-        () => callGroq({ prompt, history, images: null, systemInstruction, classification, signal }),
+        () =>
+          callGroq({
+            prompt,
+            history,
+            images: null,
+            classification,
+            sourcesOut: collectedSources,
+            getWebFallback,
+            signal,
+          }),
       ],
     ];
   } else if (mode === 'speed') {
     chain = [
       [
         'Groq',
-        () => callGroq({ prompt, history, images: null, systemInstruction, classification, signal }),
+        () =>
+          callGroq({
+            prompt,
+            history,
+            images: null,
+            classification,
+            sourcesOut: collectedSources,
+            getWebFallback,
+            signal,
+          }),
       ],
       [
         'Google AI Studio',
@@ -652,16 +780,24 @@ export async function* routeAndStream(params: {
             prompt,
             history,
             images: null,
-            systemInstruction,
             classification,
             mode,
             sourcesOut: collectedSources,
+            getWebFallback,
             signal,
           }),
       ],
       [
         'OpenRouter',
-        () => callOpenRouter({ prompt, history, systemInstruction, classification, signal }),
+        () =>
+          callOpenRouter({
+            prompt,
+            history,
+            classification,
+            sourcesOut: collectedSources,
+            getWebFallback,
+            signal,
+          }),
       ],
     ];
   } else {
@@ -673,20 +809,37 @@ export async function* routeAndStream(params: {
             prompt,
             history,
             images: null,
-            systemInstruction,
             classification,
             mode,
             sourcesOut: collectedSources,
+            getWebFallback,
             signal,
           }),
       ],
       [
         'Groq',
-        () => callGroq({ prompt, history, images: null, systemInstruction, classification, signal }),
+        () =>
+          callGroq({
+            prompt,
+            history,
+            images: null,
+            classification,
+            sourcesOut: collectedSources,
+            getWebFallback,
+            signal,
+          }),
       ],
       [
         'OpenRouter',
-        () => callOpenRouter({ prompt, history, systemInstruction, classification, signal }),
+        () =>
+          callOpenRouter({
+            prompt,
+            history,
+            classification,
+            sourcesOut: collectedSources,
+            getWebFallback,
+            signal,
+          }),
       ],
     ];
   }
