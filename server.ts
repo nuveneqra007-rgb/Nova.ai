@@ -13,8 +13,9 @@ import {
   clearAllUserSessions,
   isValidId,
 } from './src/memory.ts';
-import { routeAndStream } from './src/router.ts';
+import { routeAndStream, type ByokKeys } from './src/router.ts';
 import { isValidTimeZone } from './src/context.ts';
+import { getDbMode } from './src/db.ts';
 import { getKnowledgeStore, initKnowledgeDb } from './src/knowledge.ts';
 import { telemetry } from './src/telemetry.ts';
 
@@ -22,7 +23,9 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-const PORT = Number(process.env.PORT) || 3000;
+const PORT = process.env.DEFAULT_APP_PORT
+  ? Number(process.env.DEFAULT_APP_PORT)
+  : Number(process.env.PORT) || 3000;
 const HOST = '0.0.0.0';
 
 app.disable('x-powered-by');
@@ -77,7 +80,14 @@ app.use((req, res, next) => {
     },
     credentials: true,
     methods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
+    allowedHeaders: [
+      'Content-Type',
+      'Authorization',
+      'X-Requested-With',
+      'x-gemini-key',
+      'x-groq-key',
+      'x-openrouter-key',
+    ],
   })(req, res, next);
 });
 
@@ -213,8 +223,45 @@ function getClientIp(req: express.Request): string {
   return (req.ip || 'unknown').slice(0, 64);
 }
 
+// ── Middleware BYOK (Claves solo en memoria de la petición HTTP) ───────────────
+function readHeaderKey(raw: string | string[] | undefined): string | undefined {
+  const val = Array.isArray(raw) ? raw[0] : raw;
+  if (typeof val !== 'string') return undefined;
+  const trimmed = val.trim();
+  if (!trimmed || trimmed.length > 512) return undefined;
+  return trimmed;
+}
+
+export function extractByokKeys(req: express.Request): ByokKeys {
+  const geminiKey =
+    readHeaderKey(req.headers['x-gemini-key']) ||
+    (process.env.GEMINI_API_KEY || '').trim() ||
+    undefined;
+  const groqKey =
+    readHeaderKey(req.headers['x-groq-key']) ||
+    (process.env.GROQ_API_KEY || '').trim() ||
+    undefined;
+  const openrouterKey =
+    readHeaderKey(req.headers['x-openrouter-key']) ||
+    (process.env.OPENROUTER_API_KEY || '').trim() ||
+    undefined;
+
+  return { geminiKey, groqKey, openrouterKey };
+}
+
+export function byokMiddleware(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+): void {
+  res.locals.byokKeys = extractByokKeys(req);
+  next();
+}
+
 // ── API Router ────────────────────────────────────────────────────────────────
 const apiRouter = express.Router();
+
+apiRouter.use(byokMiddleware);
 
 apiRouter.use((req, res, next) => {
   const ip = getClientIp(req);
@@ -226,12 +273,14 @@ apiRouter.use((req, res, next) => {
 });
 
 apiRouter.get('/health', (_req, res) => {
+  const keys = (res.locals.byokKeys || {}) as ByokKeys;
   res.json({
     status: 'online',
+    database: getDbMode(),
     providers_configured: {
-      gemini: Boolean(process.env.GEMINI_API_KEY),
-      groq: Boolean(process.env.GROQ_API_KEY),
-      openrouter: Boolean(process.env.OPENROUTER_API_KEY),
+      gemini: Boolean(keys.geminiKey),
+      groq: Boolean(keys.groqKey),
+      openrouter: Boolean(keys.openrouterKey),
     },
   });
 });
@@ -371,9 +420,11 @@ apiRouter.post('/chat', async (req, res) => {
     }
   });
 
+  const keys = (res.locals.byokKeys || {}) as ByokKeys;
   let finalText = '';
   let usedProvider = 'Unknown';
   let totalLatency = 0.0;
+  let streamCompleted = false;
 
   try {
     for await (const event of routeAndStream({
@@ -385,27 +436,20 @@ apiRouter.post('/chat', async (req, res) => {
       locale,
       userId,
       isAuthenticated: false,
+      keys,
       signal: abortController.signal,
     })) {
       if (abortController.signal.aborted) break;
-      if (event.type === 'done') {
-        finalText = event.full_text || '';
+      if (event.type === 'chunk' && event.text) {
+        finalText += event.text;
+      } else if (event.type === 'done') {
+        if (event.full_text) finalText = event.full_text;
         usedProvider = event.provider || 'Unknown';
         totalLatency = event.latency_ms ?? 0.0;
       }
       res.write(`data: ${JSON.stringify(event)}\n\n`);
     }
-
-    if (finalText && !abortController.signal.aborted) {
-      await saveMessage({
-        userId,
-        sessionId: rawSessionId,
-        message: userMsg,
-        response: finalText,
-        provider: usedProvider,
-        latencyMs: totalLatency,
-      });
-    }
+    streamCompleted = !abortController.signal.aborted;
   } catch (err) {
     console.error('[Chat API] Error interno:', err instanceof Error ? err.message : err);
     if (!abortController.signal.aborted) {
@@ -414,23 +458,43 @@ apiRouter.post('/chat', async (req, res) => {
       );
     }
   } finally {
-    res.end();
+    if (!res.writableEnded) {
+      res.end();
+    }
+  }
+
+  // Persistir en Turso justo después de cerrar el stream SSE (no antes)
+  if (streamCompleted && finalText.trim()) {
+    try {
+      await saveMessage({
+        userId,
+        sessionId: rawSessionId,
+        message: userMsg,
+        response: finalText,
+        provider: usedProvider,
+        latencyMs: totalLatency,
+      });
+    } catch (saveErr) {
+      console.error(
+        '[Chat API] Error guardando historial en Turso:',
+        saveErr instanceof Error ? saveErr.message : saveErr
+      );
+    }
   }
 });
 
 // ── Memoria Evolutiva API (/api/knowledge) ───────────────────────────────────
 
-apiRouter.get('/knowledge', (req, res) => {
+apiRouter.get('/knowledge', async (req, res) => {
   const userId = resolveAuthenticatedUser(req, res);
   const store = getKnowledgeStore();
-  store.scheduleUserHydration(userId);
   const rawFilter = typeof req.query.filter === 'string' ? req.query.filter : 'all';
   const allowedFilters = new Set(['all', 'web_verified', 'user_correction', 'disputed']);
   const filter = allowedFilters.has(rawFilter)
     ? (rawFilter as 'all' | 'web_verified' | 'user_correction' | 'disputed')
     : 'all';
   const query = typeof req.query.q === 'string' ? req.query.q.slice(0, 100) : '';
-  const data = store.listKnowledge({
+  const data = await store.listKnowledge({
     userId,
     isAuthenticated: false,
     filter,
@@ -441,6 +505,7 @@ apiRouter.get('/knowledge', (req, res) => {
 
 apiRouter.post('/knowledge/:id/resolve', async (req, res) => {
   const userId = resolveAuthenticatedUser(req, res);
+  const keys = (res.locals.byokKeys || {}) as ByokKeys;
   const entryId = (req.params.id || '').trim();
   if (!entryId || !isValidId(entryId)) {
     res.status(400).json({ detail: 'id de conocimiento inválido' });
@@ -451,7 +516,7 @@ apiRouter.post('/knowledge/:id/resolve', async (req, res) => {
     res.status(400).json({ detail: 'action debe ser confirm_user o accept_web' });
     return;
   }
-  const updated = await getKnowledgeStore().resolveDispute(userId, entryId, action);
+  const updated = await getKnowledgeStore().resolveDispute(userId, entryId, action, keys.geminiKey);
   if (!updated) {
     res.status(404).json({ detail: 'Entrada no encontrada' });
     return;
@@ -459,14 +524,14 @@ apiRouter.post('/knowledge/:id/resolve', async (req, res) => {
   res.json({ success: true, entry: updated });
 });
 
-apiRouter.delete('/knowledge/:id', (req, res) => {
+apiRouter.delete('/knowledge/:id', async (req, res) => {
   const userId = resolveAuthenticatedUser(req, res);
   const entryId = (req.params.id || '').trim();
   if (!entryId || !isValidId(entryId)) {
     res.status(400).json({ detail: 'id de conocimiento inválido' });
     return;
   }
-  const deleted = getKnowledgeStore().deleteEntry(userId, entryId);
+  const deleted = await getKnowledgeStore().deleteEntry(userId, entryId);
   if (!deleted) {
     res.status(404).json({ detail: 'Entrada no encontrada' });
     return;
@@ -474,11 +539,20 @@ apiRouter.delete('/knowledge/:id', (req, res) => {
   res.json({ success: true, id: entryId });
 });
 
-apiRouter.delete('/knowledge', (req, res) => {
+apiRouter.delete('/knowledge', async (req, res) => {
   const userId = resolveAuthenticatedUser(req, res);
-  const removedCount = getKnowledgeStore().clearUserEntries(userId);
+  const removedCount = await getKnowledgeStore().clearUserEntries(userId);
   res.json({ success: true, removed_count: removedCount });
 });
+
+apiRouter.use(
+  (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    console.error('[API Error]', err instanceof Error ? err.message : err);
+    if (!res.headersSent) {
+      res.status(500).json({ detail: 'Error interno procesando la solicitud.' });
+    }
+  }
+);
 
 // Montar API únicamente bajo /api
 app.use('/api', apiRouter);
@@ -497,8 +571,12 @@ app.get('/', (_req, res) => {
   res.sendFile(path.join(frontendDir, 'index.html'));
 });
 
-initDb();
-initKnowledgeDb();
+Promise.all([initDb(), initKnowledgeDb()]).catch((err) => {
+  console.error(
+    '[Startup] Error inicializando esquema Turso/libSQL:',
+    err instanceof Error ? err.message : err
+  );
+});
 
 if (!process.env.VERCEL) {
   app.listen(PORT, HOST, () => {

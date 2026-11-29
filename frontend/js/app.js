@@ -53,6 +53,7 @@ const eventFeed = $('event-feed');
 
 // ── Deleted Sessions Tombstone Manager (Persistencia en LocalStorage) ────────
 const DELETED_SESSIONS_KEY = 'nova_deleted_sessions';
+const BYOK_STORAGE_KEY = 'nova_byok_keys';
 const SAFE_SESSION_ID_REGEX = /^chat_[a-zA-Z0-9_-]{4,64}$/;
 
 // Application State
@@ -62,6 +63,65 @@ let attachedImages = [];
 let sessionsCache = [];
 let activeSessionId = getOrCreateSessionId();
 let noticeTimer = null;
+
+function loadByokKeys() {
+  try {
+    const raw = localStorage.getItem(BYOK_STORAGE_KEY);
+    if (!raw) return { geminiKey: '', groqKey: '', openrouterKey: '' };
+    const parsed = JSON.parse(raw);
+    return {
+      geminiKey: typeof parsed?.geminiKey === 'string' ? parsed.geminiKey.trim() : '',
+      groqKey: typeof parsed?.groqKey === 'string' ? parsed.groqKey.trim() : '',
+      openrouterKey: typeof parsed?.openrouterKey === 'string' ? parsed.openrouterKey.trim() : '',
+    };
+  } catch {
+    return { geminiKey: '', groqKey: '', openrouterKey: '' };
+  }
+}
+
+function saveByokKeys(keys) {
+  const normalized = {
+    geminiKey: typeof keys?.geminiKey === 'string' ? keys.geminiKey.trim() : '',
+    groqKey: typeof keys?.groqKey === 'string' ? keys.groqKey.trim() : '',
+    openrouterKey: typeof keys?.openrouterKey === 'string' ? keys.openrouterKey.trim() : '',
+  };
+  try {
+    if (!normalized.geminiKey && !normalized.groqKey && !normalized.openrouterKey) {
+      localStorage.removeItem(BYOK_STORAGE_KEY);
+    } else {
+      localStorage.setItem(BYOK_STORAGE_KEY, JSON.stringify(normalized));
+    }
+  } catch {
+    showDockNotice('No se pudieron guardar las claves en el almacenamiento local.');
+  }
+  return normalized;
+}
+
+function clearByokKeys() {
+  try {
+    localStorage.removeItem(BYOK_STORAGE_KEY);
+  } catch {}
+}
+
+function getByokHeaders() {
+  const keys = loadByokKeys();
+  const headers = {};
+  if (keys.geminiKey) headers['x-gemini-key'] = keys.geminiKey;
+  if (keys.groqKey) headers['x-groq-key'] = keys.groqKey;
+  if (keys.openrouterKey) headers['x-openrouter-key'] = keys.openrouterKey;
+  return headers;
+}
+
+function apiFetch(url, options = {}) {
+  const mergedHeaders = {
+    ...getByokHeaders(),
+    ...(options.headers || {}),
+  };
+  return fetch(url, {
+    ...options,
+    headers: mergedHeaders,
+  });
+}
 
 function getDeletedSessionIds() {
   try {
@@ -173,6 +233,10 @@ document.addEventListener('keydown', (e) => {
     if (window.innerWidth <= 768) setSidebarOpen(true);
     sessionSearchInput.focus();
   } else if (e.key === 'Escape') {
+    if (typeof settingsModalBackdrop !== 'undefined' && settingsModalBackdrop && !settingsModalBackdrop.hidden) {
+      closeSettingsModal();
+      return;
+    }
     if (knowledgeModalBackdrop && !knowledgeModalBackdrop.hidden) {
       closeKnowledgeModal();
       return;
@@ -630,7 +694,7 @@ async function handleSend() {
     const detectedLocale =
       typeof navigator !== 'undefined' && navigator.language ? navigator.language : 'es-DO';
 
-    const response = await fetch('/api/chat', {
+    const response = await apiFetch('/api/chat', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -647,7 +711,17 @@ async function handleSend() {
     });
 
     if (!response.ok || !response.body) {
-      throw new Error(`HTTP ${response.status}`);
+      let detail = '';
+      try {
+        const errPayload = await response.json();
+        detail = errPayload?.detail || '';
+      } catch {
+        detail = '';
+      }
+      const httpErr = new Error(detail || `HTTP ${response.status}`);
+      httpErr.isServerResponse = true;
+      httpErr.statusCode = response.status;
+      throw httpErr;
     }
 
     const reader = response.body.getReader();
@@ -755,6 +829,9 @@ async function handleSend() {
     }
 
     await fetchSessions(sessionSearchInput.value);
+    if (!sessionsCache.some((s) => s.session_id === activeSessionId)) {
+      setTimeout(() => fetchSessions(sessionSearchInput.value), 350);
+    }
     fetchTelemetry();
     fetchKnowledgeCount();
     if (shouldDelayedMemoryRefresh) {
@@ -769,8 +846,10 @@ async function handleSend() {
     if (err && err.name === 'AbortError') {
       return;
     }
-    contentEl.innerHTML =
-      '<div class="error-inline">Error de conexión con el motor Nova. Verifica tu red o la disponibilidad del servidor.</div>';
+    const errText = err && err.isServerResponse && err.message
+      ? `Error del servidor (${err.statusCode || 'API'}): ${err.message}`
+      : 'Error de conexión con el motor Nova. Verifica tu red o la disponibilidad del servidor.';
+    contentEl.innerHTML = `<div class="error-inline">${escapeHTML(errText)}</div>`;
   } finally {
     activeStreamController = null;
     isStreaming = false;
@@ -895,7 +974,7 @@ if (clearHistoryBtn) {
 
     // 3. Notificar al backend en segundo plano
     try {
-      await fetch('/api/sessions', {
+      await apiFetch('/api/sessions', {
         method: 'DELETE',
       });
     } catch {
@@ -915,7 +994,7 @@ sessionSearchInput.addEventListener('input', () => {
 async function fetchSessions(query = '') {
   try {
     const qs = query.trim() ? `?q=${encodeURIComponent(query.trim())}` : '';
-    const res = await fetch(`/api/sessions${qs}`);
+    const res = await apiFetch(`/api/sessions${qs}`);
     if (!res.ok) return;
     const data = await res.json();
     const rawSessions = Array.isArray(data.sessions) ? data.sessions : [];
@@ -1001,9 +1080,9 @@ async function deleteChatSession(sid) {
 
   showDockNotice('Conversación eliminada.');
 
-  // 4. Notificar al backend para que elimine en memoria y Supabase
+  // 4. Notificar al backend para que elimine en Turso
   try {
-    await fetch(`/api/sessions/${encodeURIComponent(sid)}`, {
+    await apiFetch(`/api/sessions/${encodeURIComponent(sid)}`, {
       method: 'DELETE',
     });
   } catch (err) {
@@ -1022,7 +1101,7 @@ async function loadSessionHistory(sess) {
   }
 
   try {
-    const res = await fetch(`/api/history?session_id=${encodeURIComponent(sess.session_id)}`);
+    const res = await apiFetch(`/api/history?session_id=${encodeURIComponent(sess.session_id)}`);
     if (!res.ok) return;
     const data = await res.json();
     const entries = Array.isArray(data.history) ? data.history : [];
@@ -1063,7 +1142,7 @@ async function loadSessionHistory(sess) {
 // ── Health & Telemetry Polling ───────────────────────────────────────────────
 async function fetchHealth() {
   try {
-    const res = await fetch('/api/health');
+    const res = await apiFetch('/api/health');
     if (!res.ok) return;
     const data = await res.json();
     const cfg = data.providers_configured || {};
@@ -1089,7 +1168,7 @@ function applyChannelState(topbarEl, drawerEl, isConfigured) {
 
 async function fetchTelemetry() {
   try {
-    const res = await fetch('/api/telemetry');
+    const res = await apiFetch('/api/telemetry');
     if (!res.ok) return;
     const data = await res.json();
 
@@ -1266,7 +1345,7 @@ function renderDisputeBox(container, disputedEntry) {
     confirmBtn.disabled = true;
     acceptBtn.disabled = true;
     try {
-      const res = await fetch(`/api/knowledge/${encodeURIComponent(disputedEntry.id)}/resolve`, {
+      const res = await apiFetch(`/api/knowledge/${encodeURIComponent(disputedEntry.id)}/resolve`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action }),
@@ -1299,7 +1378,7 @@ function renderDisputeBox(container, disputedEntry) {
 async function fetchKnowledgeCount() {
   if (!memoryCountNum) return;
   try {
-    const res = await fetch('/api/knowledge?filter=all');
+    const res = await apiFetch('/api/knowledge?filter=all');
     if (!res.ok) return;
     const data = await res.json();
     const count = Number(data.totalActive ?? (Array.isArray(data.entries) ? data.entries.length : 0));
@@ -1338,7 +1417,7 @@ async function fetchKnowledgeList() {
     const params = new URLSearchParams({ filter: activeKnowledgeFilter });
     if (q) params.set('q', q);
 
-    const res = await fetch(`/api/knowledge?${params.toString()}`);
+    const res = await apiFetch(`/api/knowledge?${params.toString()}`);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
 
@@ -1453,7 +1532,7 @@ function renderKnowledgeList(entries) {
     delBtn.addEventListener('click', async () => {
       delBtn.disabled = true;
       try {
-        const res = await fetch(`/api/knowledge/${encodeURIComponent(entry.id)}`, {
+        const res = await apiFetch(`/api/knowledge/${encodeURIComponent(entry.id)}`, {
           method: 'DELETE',
         });
         if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -1498,7 +1577,7 @@ function renderKnowledgeList(entries) {
         keepBtn.disabled = true;
         webBtn.disabled = true;
         try {
-          const res = await fetch(`/api/knowledge/${encodeURIComponent(entry.id)}/resolve`, {
+          const res = await apiFetch(`/api/knowledge/${encodeURIComponent(entry.id)}/resolve`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ action }),
@@ -1593,7 +1672,7 @@ if (knowledgeClearBtn && knowledgeClearConfirm && knowledgeClearYesBtn && knowle
   knowledgeClearYesBtn.addEventListener('click', async () => {
     knowledgeClearYesBtn.disabled = true;
     try {
-      const res = await fetch('/api/knowledge', { method: 'DELETE' });
+      const res = await apiFetch('/api/knowledge', { method: 'DELETE' });
       if (!res.ok) throw new Error('HTTP ' + res.status);
       knowledgeClearConfirm.hidden = true;
       knowledgeClearBtn.hidden = false;
@@ -1607,7 +1686,112 @@ if (knowledgeClearBtn && knowledgeClearConfirm && knowledgeClearYesBtn && knowle
   });
 }
 
+// ── Modal Ajustes BYOK (localStorage) ────────────────────────────────────────
+const settingsOpenBtn = $('settings-open-btn');
+const settingsModalBackdrop = $('settings-modal-backdrop');
+const settingsCloseBtn = $('settings-close-btn');
+const settingsForm = $('settings-form');
+const settingsClearBtn = $('settings-clear-btn');
+const byokActiveCount = $('byok-active-count');
+const byokGeminiInput = $('byok-gemini-input');
+const byokGroqInput = $('byok-groq-input');
+const byokOpenRouterInput = $('byok-openrouter-input');
+const byokGeminiStatus = $('byok-gemini-status');
+const byokGroqStatus = $('byok-groq-status');
+const byokOpenRouterStatus = $('byok-openrouter-status');
+
+function syncByokStatusUI() {
+  const keys = loadByokKeys();
+  const pairs = [
+    [byokGeminiInput, byokGeminiStatus, keys.geminiKey],
+    [byokGroqInput, byokGroqStatus, keys.groqKey],
+    [byokOpenRouterInput, byokOpenRouterStatus, keys.openrouterKey],
+  ];
+
+  let count = 0;
+  pairs.forEach(([inputEl, statusEl, val]) => {
+    const hasVal = Boolean(val);
+    if (hasVal) count++;
+    if (inputEl && document.activeElement !== inputEl) {
+      inputEl.value = val;
+    }
+    if (statusEl) {
+      statusEl.textContent = hasVal ? 'Guardada en este navegador' : 'Usando servidor / Sin clave';
+      statusEl.classList.toggle('saved', hasVal);
+    }
+  });
+
+  if (byokActiveCount) {
+    byokActiveCount.textContent = count > 0 ? `${count}/3` : 'BYOK';
+  }
+}
+
+function openSettingsModal() {
+  if (!settingsModalBackdrop) return;
+  syncByokStatusUI();
+  settingsModalBackdrop.hidden = false;
+  if (window.innerWidth <= 768) setSidebarOpen(false);
+  if (byokGeminiInput) byokGeminiInput.focus();
+}
+
+function closeSettingsModal() {
+  if (!settingsModalBackdrop) return;
+  settingsModalBackdrop.hidden = true;
+  if (settingsOpenBtn) settingsOpenBtn.focus();
+}
+
+if (settingsOpenBtn) {
+  settingsOpenBtn.addEventListener('click', openSettingsModal);
+}
+if (settingsCloseBtn) {
+  settingsCloseBtn.addEventListener('click', closeSettingsModal);
+}
+if (settingsModalBackdrop) {
+  settingsModalBackdrop.addEventListener('click', (e) => {
+    if (e.target === settingsModalBackdrop) closeSettingsModal();
+  });
+}
+
+document.querySelectorAll('.settings-toggle-vis-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const targetId = btn.getAttribute('data-target');
+    const inputEl = targetId ? $(targetId) : null;
+    if (!inputEl) return;
+    const isHidden = inputEl.type === 'password';
+    inputEl.type = isHidden ? 'text' : 'password';
+    btn.textContent = isHidden ? 'Ocultar' : 'Ver';
+  });
+});
+
+if (settingsForm) {
+  settingsForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    saveByokKeys({
+      geminiKey: byokGeminiInput ? byokGeminiInput.value : '',
+      groqKey: byokGroqInput ? byokGroqInput.value : '',
+      openrouterKey: byokOpenRouterInput ? byokOpenRouterInput.value : '',
+    });
+    syncByokStatusUI();
+    closeSettingsModal();
+    await fetchHealth();
+    showDockNotice('Ajustes BYOK guardados en este navegador.');
+  });
+}
+
+if (settingsClearBtn) {
+  settingsClearBtn.addEventListener('click', async () => {
+    clearByokKeys();
+    if (byokGeminiInput) byokGeminiInput.value = '';
+    if (byokGroqInput) byokGroqInput.value = '';
+    if (byokOpenRouterInput) byokOpenRouterInput.value = '';
+    syncByokStatusUI();
+    await fetchHealth();
+    showDockNotice('Claves BYOK eliminadas del navegador.');
+  });
+}
+
 // ── Boot Initialization ──────────────────────────────────────────────────────
+syncByokStatusUI();
 fetchHealth();
 fetchKnowledgeCount();
 startTypewriter();

@@ -77,9 +77,10 @@ ${safeEvidence.join('\n')}`;
 async function callGroqJudge(
   judgePrompt: string,
   signal?: AbortSignal,
-  onRaw?: (raw: string | null, err?: string) => void
+  onRaw?: (raw: string | null, err?: string) => void,
+  overrideKey?: string
 ): Promise<Partial<JudgeVerdict> | null> {
-  const apiKey = (process.env.GROQ_API_KEY || '').trim();
+  const apiKey = (overrideKey || process.env.GROQ_API_KEY || '').trim();
   if (!apiKey) return null;
 
   const client = new Groq({ apiKey });
@@ -126,9 +127,10 @@ async function callGroqJudge(
 async function callGeminiFallbackJudge(
   judgePrompt: string,
   signal?: AbortSignal,
-  onRaw?: (raw: string | null, err?: string) => void
+  onRaw?: (raw: string | null, err?: string) => void,
+  overrideKey?: string
 ): Promise<Partial<JudgeVerdict> | null> {
-  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  const apiKey = (overrideKey || process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey) return null;
 
   const ai = new GoogleGenAI({
@@ -281,28 +283,40 @@ export async function evaluateWithCriticalJudge(params: {
   prompt: string;
   items: SearchEvidenceItem[];
   signal?: AbortSignal;
+  groqKey?: string;
+  geminiKey?: string;
   onDebugTrace?: (trace: {
     judgePrompt: string;
     attempts: Array<{ provider: string; model: string; rawResponse: string | null; error?: string }>;
   }) => void;
 }): Promise<JudgeVerdict | null> {
-  const { prompt, items, signal, onDebugTrace } = params;
+  const { prompt, items, signal, groqKey, geminiKey, onDebugTrace } = params;
   if (items.length === 0) return null;
 
   const judgePrompt = buildJudgePrompt(prompt, items);
   const attempts: Array<{ provider: string; model: string; rawResponse: string | null; error?: string }> = [];
 
-  const groqRaw = await callGroqJudge(judgePrompt, signal, (rawResponse, error) => {
-    attempts.push({ provider: 'groq', model: GROQ_JUDGE_MODEL, rawResponse, error });
-  });
+  const groqRaw = await callGroqJudge(
+    judgePrompt,
+    signal,
+    (rawResponse, error) => {
+      attempts.push({ provider: 'groq', model: GROQ_JUDGE_MODEL, rawResponse, error });
+    },
+    groqKey
+  );
   if (groqRaw) {
     if (onDebugTrace) onDebugTrace({ judgePrompt, attempts });
     return normalizeJudgeResult(groqRaw, 'groq');
   }
 
-  const geminiRaw = await callGeminiFallbackJudge(judgePrompt, signal, (rawResponse, error) => {
-    attempts.push({ provider: 'gemini', model: GEMINI_JUDGE_MODEL, rawResponse, error });
-  });
+  const geminiRaw = await callGeminiFallbackJudge(
+    judgePrompt,
+    signal,
+    (rawResponse, error) => {
+      attempts.push({ provider: 'gemini', model: GEMINI_JUDGE_MODEL, rawResponse, error });
+    },
+    geminiKey
+  );
   if (geminiRaw) {
     if (onDebugTrace) onDebugTrace({ judgePrompt, attempts });
     return normalizeJudgeResult(geminiRaw, 'gemini');

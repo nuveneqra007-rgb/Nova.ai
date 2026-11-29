@@ -96,6 +96,23 @@
           </span>
           <span class="memory-count-num" id="memory-count-num">0</span>
         </button>
+
+        <button
+          class="memory-open-btn"
+          id="settings-open-btn"
+          type="button"
+          aria-haspopup="dialog"
+          aria-controls="settings-modal"
+        >
+          <span class="memory-open-label">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="3"/>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+            </svg>
+            <span>Ajustes</span>
+          </span>
+          <span class="memory-count-num" id="byok-active-count">BYOK</span>
+        </button>
       </div>
 
       <div class="sidebar-footer">
@@ -353,6 +370,112 @@
             </div>
           </div>
         </div>
+      </div>
+    </div>
+
+    <!-- ── Modal Discreto: Ajustes BYOK (Claves en Navegador) ─────────────── -->
+    <div class="knowledge-modal-backdrop" id="settings-modal-backdrop" hidden>
+      <div
+        class="knowledge-modal settings-modal"
+        id="settings-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="settings-modal-title"
+      >
+        <div class="knowledge-modal-header">
+          <div class="knowledge-modal-heading">
+            <h2 class="knowledge-modal-title" id="settings-modal-title">Ajustes de API (BYOK)</h2>
+            <span class="knowledge-summary-meta">Almacenamiento local</span>
+          </div>
+          <button
+            class="icon-btn"
+            id="settings-close-btn"
+            type="button"
+            aria-label="Cerrar ajustes de API"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+
+        <form class="settings-form" id="settings-form">
+          <p class="settings-notice">
+            Tus claves se guardan únicamente en el <code>localStorage</code> de este navegador y se envían por petición mediante cabeceras HTTP. Nunca se almacenan en la base de datos ni en los logs del servidor.
+          </p>
+
+          <div class="settings-field">
+            <div class="settings-label-row">
+              <label class="settings-label" for="byok-gemini-input">GEMINI_API_KEY</label>
+              <span class="settings-key-status" id="byok-gemini-status">Usando servidor / Sin clave</span>
+            </div>
+            <div class="settings-input-row">
+              <input
+                type="password"
+                class="settings-input"
+                id="byok-gemini-input"
+                placeholder="AIza..."
+                autocomplete="off"
+                spellcheck="false"
+              >
+              <button
+                type="button"
+                class="settings-toggle-vis-btn"
+                data-target="byok-gemini-input"
+                aria-label="Mostrar u ocultar GEMINI_API_KEY"
+              >Ver</button>
+            </div>
+          </div>
+
+          <div class="settings-field">
+            <div class="settings-label-row">
+              <label class="settings-label" for="byok-groq-input">GROQ_API_KEY</label>
+              <span class="settings-key-status" id="byok-groq-status">Usando servidor / Sin clave</span>
+            </div>
+            <div class="settings-input-row">
+              <input
+                type="password"
+                class="settings-input"
+                id="byok-groq-input"
+                placeholder="gsk_..."
+                autocomplete="off"
+                spellcheck="false"
+              >
+              <button
+                type="button"
+                class="settings-toggle-vis-btn"
+                data-target="byok-groq-input"
+                aria-label="Mostrar u ocultar GROQ_API_KEY"
+              >Ver</button>
+            </div>
+          </div>
+
+          <div class="settings-field">
+            <div class="settings-label-row">
+              <label class="settings-label" for="byok-openrouter-input">OPENROUTER_API_KEY</label>
+              <span class="settings-key-status" id="byok-openrouter-status">Usando servidor / Sin clave</span>
+            </div>
+            <div class="settings-input-row">
+              <input
+                type="password"
+                class="settings-input"
+                id="byok-openrouter-input"
+                placeholder="sk-or-v1-..."
+                autocomplete="off"
+                spellcheck="false"
+              >
+              <button
+                type="button"
+                class="settings-toggle-vis-btn"
+                data-target="byok-openrouter-input"
+                aria-label="Mostrar u ocultar OPENROUTER_API_KEY"
+              >Ver</button>
+            </div>
+          </div>
+
+          <div class="knowledge-modal-footer settings-footer">
+            <button class="knowledge-clear-btn" id="settings-clear-btn" type="button">Limpiar claves</button>
+            <button class="settings-save-btn" id="settings-save-btn" type="submit">Guardar ajustes</button>
+          </div>
+        </form>
       </div>
     </div>
 

@@ -3,11 +3,15 @@
   "version": "2.0.0",
   "description": "Nova AI — Multi-Provider Intelligence Platform with Real-Time Routing",
   "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "scripts": {
     "dev": "tsx watch server.ts",
     "build": "tsc --noEmit && mkdir -p public && cp -r frontend/* public/",
     "start": "node server.ts",
     "lint": "tsc --noEmit",
+    "db:init": "tsx scripts/init-turso.ts",
     "test:critical": "tsx --test src/critical.test.ts src/knowledge.test.ts",
     "test:ping:embed": "node test/embedding-ping.test.js",
     "test:ping:gemini": "node test/gemini-chat-fallback.test.js",
@@ -17,6 +21,7 @@
   },
   "dependencies": {
     "@google/genai": "^3.6.1",
+    "@libsql/client": "^0.18.0",
     "@types/cors": "^2.8.19",
     "@types/express": "^5.0.6",
     "@types/node": "^26.6.6",

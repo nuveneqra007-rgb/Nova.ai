@@ -29,12 +29,12 @@ function l2Normalize(values: number[]): Float32Array {
  */
 export async function generateEmbedding768(
   text: string,
-  options: { useCache?: boolean; timeoutMs?: number } = {}
+  options: { useCache?: boolean; timeoutMs?: number; apiKey?: string } = {}
 ): Promise<Float32Array | null> {
   const cleanText = (text || '').trim().slice(0, 2000);
   if (!cleanText) return null;
 
-  const { useCache = true, timeoutMs = 1200 } = options;
+  const { useCache = true, timeoutMs = 1200, apiKey: overrideKey } = options;
   if (useCache) {
     const cached = queryEmbedCache.get(cleanText);
     if (cached) {
@@ -44,7 +44,7 @@ export async function generateEmbedding768(
     }
   }
 
-  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  const apiKey = (overrideKey || process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey) return null;
 
   const ai = new GoogleGenAI({

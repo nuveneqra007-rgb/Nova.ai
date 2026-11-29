@@ -42,6 +42,12 @@ export interface GroundingSource {
   uri: string;
 }
 
+export interface ByokKeys {
+  geminiKey?: string;
+  groqKey?: string;
+  openrouterKey?: string;
+}
+
 export interface RouterEvent {
   type: 'researching' | 'connecting' | 'chunk' | 'failover' | 'error' | 'done';
   provider?: string;
@@ -118,17 +124,25 @@ function createLinkedController(
   };
 }
 
+function redactSecretTokens(text: string): string {
+  return text
+    .replace(/AIza[0-9A-Za-z_-]{16,}/g, '[REDACTED_KEY]')
+    .replace(/gsk_[0-9A-Za-z_-]{16,}/g, '[REDACTED_KEY]')
+    .replace(/sk-or-[0-9A-Za-z_-]{16,}/g, '[REDACTED_KEY]')
+    .replace(/Bearer\s+[0-9A-Za-z._-]{12,}/gi, 'Bearer [REDACTED_KEY]');
+}
+
 function extractErrorMessage(raw: unknown): string {
   if (!raw) return 'Error desconocido';
   const str = raw instanceof Error ? raw.message : String(raw);
   try {
     const parsed = JSON.parse(str);
     const msg = parsed?.error?.message || parsed?.[0]?.error?.message || parsed?.message;
-    if (typeof msg === 'string') return msg.trim();
+    if (typeof msg === 'string') return redactSecretTokens(msg.trim());
   } catch {
     // No es JSON simple
   }
-  const clean = str.replace(/[\r\n\t]+/g, ' ').trim();
+  const clean = redactSecretTokens(str.replace(/[\r\n\t]+/g, ' ').trim());
   return clean.length > 70 ? `${clean.slice(0, 67)}…` : clean;
 }
 
@@ -188,9 +202,10 @@ async function* callOpenRouter(params: {
   images?: string[] | null;
   classification: PromptClassification;
   systemInstruction: string;
+  apiKey?: string;
   signal?: AbortSignal;
 }): AsyncGenerator<string, void, unknown> {
-  const apiKey = (process.env.OPENROUTER_API_KEY || '').trim();
+  const apiKey = (params.apiKey || process.env.OPENROUTER_API_KEY || '').trim();
   if (!apiKey) {
     throw new Error('OPENROUTER_API_KEY no configurada');
   }
@@ -276,7 +291,7 @@ async function* callOpenRouter(params: {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${apiKey}`,
-          'HTTP-Referer': 'https://novaai-bay.vercel.app',
+          'HTTP-Referer': process.env.APP_URL || 'https://nova-ai.koyeb.app',
           'X-Title': 'Nova AI',
           'Content-Type': 'application/json',
         },
@@ -365,9 +380,10 @@ async function* callGemini(params: {
   classification: PromptClassification;
   systemInstruction: string;
   sourcesOut: GroundingSource[];
+  apiKey?: string;
   signal?: AbortSignal;
 }): AsyncGenerator<string, void, unknown> {
-  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  const apiKey = (params.apiKey || process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY no configurada');
   }
@@ -519,9 +535,10 @@ async function* callGroqLastResort(params: {
   images: string[] | null;
   classification: PromptClassification;
   systemInstruction: string;
+  apiKey?: string;
   signal?: AbortSignal;
 }): AsyncGenerator<string, void, unknown> {
-  const apiKey = (process.env.GROQ_API_KEY || '').trim();
+  const apiKey = (params.apiKey || process.env.GROQ_API_KEY || '').trim();
   if (!apiKey) {
     throw new Error('GROQ_API_KEY no configurada');
   }
@@ -628,12 +645,13 @@ async function distillVerifiedKnowledgeAsync(params: {
   confidence: number;
   judgeVerdict: JudgeVerdict | null;
   injectionBlockedCount: number;
+  keys?: ByokKeys;
 }): Promise<number> {
-  const { userId, isAuthenticated, prompt, items, confidence, judgeVerdict, injectionBlockedCount } = params;
+  const { userId, isAuthenticated, prompt, items, confidence, judgeVerdict, injectionBlockedCount, keys } = params;
   if (injectionBlockedCount > 0 || items.length === 0) return 0;
 
   const store = getKnowledgeStore();
-  const budget = store.getBudgetStatus(userId, isAuthenticated);
+  const budget = await store.getBudgetStatus(userId, isAuthenticated);
   if (budget.distillationsUsed >= budget.distillationsMax) return 0;
   if (budget.highConfidenceDistillOnly && confidence < 0.80) return 0;
   if (confidence < 0.65) return 0;
@@ -642,10 +660,12 @@ async function distillVerifiedKnowledgeAsync(params: {
   let effectiveVerdict = judgeVerdict;
   if (!effectiveVerdict && !budget.judgeExhausted) {
     try {
-      store.consumeBudget(userId, 'judge_calls_used', 1);
+      await store.consumeBudget(userId, 'judge_calls_used', 1);
       effectiveVerdict = await evaluateWithCriticalJudge({
         prompt,
         items,
+        groqKey: keys?.groqKey,
+        geminiKey: keys?.geminiKey,
       });
     } catch (err) {
       console.error(
@@ -684,10 +704,11 @@ async function distillVerifiedKnowledgeAsync(params: {
         evidenceUrls: items.slice(0, 3).map((i) => i.uri),
         evidenceDomains: uniqueDomains,
         volatility: prop.volatility,
+        geminiApiKey: keys?.geminiKey,
       });
       if (result.action !== 'blocked') {
         saved += 1;
-        store.consumeBudget(userId, 'distillations_used', 1);
+        await store.consumeBudget(userId, 'distillations_used', 1);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -710,6 +731,7 @@ export async function* routeAndStream(params: {
   locale?: string;
   userId?: string;
   isAuthenticated?: boolean;
+  keys?: ByokKeys;
   signal?: AbortSignal;
 }): AsyncGenerator<RouterEvent, void, unknown> {
   const {
@@ -721,6 +743,7 @@ export async function* routeAndStream(params: {
     locale = 'es-DO',
     userId = 'anonymous',
     isAuthenticated = false,
+    keys,
     signal,
   } = params;
 
@@ -756,10 +779,9 @@ export async function* routeAndStream(params: {
   let userCorrectionEntry: KnowledgeEntry | null = null;
 
   if (!skipCriticalPipeline) {
-    store.scheduleUserHydration(userId);
     // 1. Detectar si el usuario está enseñando o corrigiendo un dato (Contrato 3 & 5)
     const correction = detectUserCorrection(prompt);
-    const budgetBefore = store.getBudgetStatus(userId, isAuthenticated);
+    const budgetBefore = await store.getBudgetStatus(userId, isAuthenticated);
 
     if (correction.isCorrection && !budgetBefore.correctionExhausted) {
       try {
@@ -772,9 +794,10 @@ export async function* routeAndStream(params: {
           sourceType: 'user_correction',
           confidence: calculateConfidence({ sourceType: 'user_correction', corroborationCount: 0 }),
           volatility: detectVolatility(correction.statement),
+          geminiApiKey: keys?.geminiKey,
         });
         userCorrectionEntry = upserted.entry;
-        store.consumeBudget(userId, 'corrections_used', 1);
+        await store.consumeBudget(userId, 'corrections_used', 1);
       } catch {
         // Ignorar si la corrección fue bloqueada por inyección
       }
@@ -785,6 +808,7 @@ export async function* routeAndStream(params: {
       userId,
       query: prompt,
       limit: 5,
+      geminiApiKey: keys?.geminiKey,
     });
     learnedEntries = retrieved.entries;
     evalRetrievedCount = learnedEntries.length;
@@ -814,7 +838,7 @@ export async function* routeAndStream(params: {
       !signal?.aborted
     ) {
       const volatility = detectVolatility(prompt);
-      const cached = store.getCachedVerification<CachedWebPackage>(prompt, volatility, timezone);
+      const cached = await store.getCachedVerification<CachedWebPackage>(prompt, volatility, timezone);
 
       if (cached) {
         evalCacheHit = true;
@@ -837,11 +861,11 @@ export async function* routeAndStream(params: {
           tier: derived.tier,
         };
       } else {
-        const budget = store.getBudgetStatus(userId, isAuthenticated);
+        const budget = await store.getBudgetStatus(userId, isAuthenticated);
 
         if (!budget.searchExhausted) {
           yield { type: 'researching' };
-          store.consumeBudget(userId, 'searches_used', 1);
+          await store.consumeBudget(userId, 'searches_used', 1);
 
           const pass1 = await fetchLiveWebContext(prompt, { timezone, signal });
           if (pass1 && pass1.items.length > 0) {
@@ -866,7 +890,7 @@ export async function* routeAndStream(params: {
             // Contrato 9 + Contrato 8: segunda búsqueda si conf < 0.55 y bajo 80% presupuesto
             if (workingConf < 0.55 && budget.allowSecondPass && !signal?.aborted) {
               evalSecondPassUsed = true;
-              store.consumeBudget(userId, 'searches_used', 1);
+              await store.consumeBudget(userId, 'searches_used', 1);
               const pass2 = await fetchLiveWebContext(prompt, {
                 timezone,
                 signal,
@@ -915,13 +939,15 @@ export async function* routeAndStream(params: {
               : 'partial';
 
             // Contrato 1 & 8: LLM Judge (Groq openai/gpt-oss-120b -> gemini-3.1-flash-lite) solo si pre-triage lo pide y hay cuota
-            const budgetForJudge = store.getBudgetStatus(userId, isAuthenticated);
+            const budgetForJudge = await store.getBudgetStatus(userId, isAuthenticated);
             if (finalPreTriage.needsLlmJudge && !budgetForJudge.judgeExhausted && !signal?.aborted) {
-              store.consumeBudget(userId, 'judge_calls_used', 1);
+              await store.consumeBudget(userId, 'judge_calls_used', 1);
               const verdict = await evaluateWithCriticalJudge({
                 prompt,
                 items: workingItems,
                 signal,
+                groqKey: keys?.groqKey,
+                geminiKey: keys?.geminiKey,
               });
               if (verdict) {
                 activeJudgeVerdict = verdict;
@@ -964,7 +990,7 @@ export async function* routeAndStream(params: {
                 (it) => getDomainAuthorityWeight(it.uri) >= 0.75
               );
               if (contradictions.length > 0 && highAuthSource) {
-                const marked = store.markDisputed(existingUserCorr.id, {
+                const marked = await store.markDisputed(existingUserCorr.id, {
                   webClaim: highAuthSource.title,
                   webSource: extractDomain(highAuthSource.uri),
                   webUrl: highAuthSource.uri,
@@ -979,7 +1005,7 @@ export async function* routeAndStream(params: {
                   };
                 }
               } else if (evalConfidence >= 0.70 && contradictions.length === 0) {
-                store.corroborateEntry(existingUserCorr.id, evalConfidence);
+                await store.corroborateEntry(existingUserCorr.id, evalConfidence);
               }
             }
 
@@ -1009,7 +1035,7 @@ export async function* routeAndStream(params: {
               confidence: evalConfidence,
               judgeVerdict: activeJudgeVerdict,
             };
-            store.setCachedVerification(prompt, volatility, timezone, cachePkg, evalConfidence);
+            await store.setCachedVerification(prompt, volatility, timezone, cachePkg, evalConfidence);
           } else if (userCorrectionEntry) {
             evalConfidence = userCorrectionEntry.confidence;
             const derived = deriveConfidenceLabel(
@@ -1135,6 +1161,7 @@ export async function* routeAndStream(params: {
             classification,
             systemInstruction,
             sourcesOut: collectedSources,
+            apiKey: keys?.geminiKey,
             signal,
           }),
       ],
@@ -1148,6 +1175,7 @@ export async function* routeAndStream(params: {
             images,
             classification,
             systemInstruction,
+            apiKey: keys?.openrouterKey,
             signal,
           }),
       ],
@@ -1160,6 +1188,7 @@ export async function* routeAndStream(params: {
             images,
             classification,
             systemInstruction,
+            apiKey: keys?.groqKey,
             signal,
           }),
       ],
@@ -1174,6 +1203,7 @@ export async function* routeAndStream(params: {
             history,
             classification,
             systemInstruction,
+            apiKey: keys?.openrouterKey,
             signal,
           }),
       ],
@@ -1187,6 +1217,7 @@ export async function* routeAndStream(params: {
             classification,
             systemInstruction,
             sourcesOut: collectedSources,
+            apiKey: keys?.geminiKey,
             signal,
           }),
       ],
@@ -1199,6 +1230,7 @@ export async function* routeAndStream(params: {
             images: null,
             classification,
             systemInstruction,
+            apiKey: keys?.groqKey,
             signal,
           }),
       ],
@@ -1305,9 +1337,10 @@ export async function* routeAndStream(params: {
         confidence: evalConfidence,
         judgeVerdict: activeJudgeVerdict,
         injectionBlockedCount: activeInjectionBlocked,
+        keys,
       });
       try {
-        store.recordTurnEvaluation({
+        await store.recordTurnEvaluation({
           userId,
           queryHash,
           retrievedCount: evalRetrievedCount,

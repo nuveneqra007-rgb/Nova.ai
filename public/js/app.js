@@ -53,6 +53,7 @@ const eventFeed = $('event-feed');
 
 // ── Deleted Sessions Tombstone Manager (Persistencia en LocalStorage) ────────
 const DELETED_SESSIONS_KEY = 'nova_deleted_sessions';
+const BYOK_STORAGE_KEY = 'nova_byok_keys';
 const SAFE_SESSION_ID_REGEX = /^chat_[a-zA-Z0-9_-]{4,64}$/;
 
 // Application State
@@ -62,6 +63,65 @@ let attachedImages = [];
 let sessionsCache = [];
 let activeSessionId = getOrCreateSessionId();
 let noticeTimer = null;
+
+function loadByokKeys() {
+  try {
+    const raw = localStorage.getItem(BYOK_STORAGE_KEY);
+    if (!raw) return { geminiKey: '', groqKey: '', openrouterKey: '' };
+    const parsed = JSON.parse(raw);
+    return {
+      geminiKey: typeof parsed?.geminiKey === 'string' ? parsed.geminiKey.trim() : '',
+      groqKey: typeof parsed?.groqKey === 'string' ? parsed.groqKey.trim() : '',
+      openrouterKey: typeof parsed?.openrouterKey === 'string' ? parsed.openrouterKey.trim() : '',
+    };
+  } catch {
+    return { geminiKey: '', groqKey: '', openrouterKey: '' };
+  }
+}
+
+function saveByokKeys(keys) {
+  const normalized = {
+    geminiKey: typeof keys?.geminiKey === 'string' ? keys.geminiKey.trim() : '',
+    groqKey: typeof keys?.groqKey === 'string' ? keys.groqKey.trim() : '',
+    openrouterKey: typeof keys?.openrouterKey === 'string' ? keys.openrouterKey.trim() : '',
+  };
+  try {
+    if (!normalized.geminiKey && !normalized.groqKey && !normalized.openrouterKey) {
+      localStorage.removeItem(BYOK_STORAGE_KEY);
+    } else {
+      localStorage.setItem(BYOK_STORAGE_KEY, JSON.stringify(normalized));
+    }
+  } catch {
+    showDockNotice('No se pudieron guardar las claves en el almacenamiento local.');
+  }
+  return normalized;
+}
+
+function clearByokKeys() {
+  try {
+    localStorage.removeItem(BYOK_STORAGE_KEY);
+  } catch {}
+}
+
+function getByokHeaders() {
+  const keys = loadByokKeys();
+  const headers = {};
+  if (keys.geminiKey) headers['x-gemini-key'] = keys.geminiKey;
+  if (keys.groqKey) headers['x-groq-key'] = keys.groqKey;
+  if (keys.openrouterKey) headers['x-openrouter-key'] = keys.openrouterKey;
+  return headers;
+}
+
+function apiFetch(url, options = {}) {
+  const mergedHeaders = {
+    ...getByokHeaders(),
+    ...(options.headers || {}),
+  };
+  return fetch(url, {
+    ...options,
+    headers: mergedHeaders,
+  });
+}
 
 function getDeletedSessionIds() {
   try {
@@ -173,6 +233,14 @@ document.addEventListener('keydown', (e) => {
     if (window.innerWidth <= 768) setSidebarOpen(true);
     sessionSearchInput.focus();
   } else if (e.key === 'Escape') {
+    if (typeof settingsModalBackdrop !== 'undefined' && settingsModalBackdrop && !settingsModalBackdrop.hidden) {
+      closeSettingsModal();
+      return;
+    }
+    if (knowledgeModalBackdrop && !knowledgeModalBackdrop.hidden) {
+      closeKnowledgeModal();
+      return;
+    }
     if (telemetryDrawer.classList.contains('open')) setTelemetryOpen(false);
     if (sidebar.classList.contains('open')) setSidebarOpen(false);
   }
@@ -447,12 +515,32 @@ function createAssistantBubble({ initialProvider = 'Conectando...', initialLaten
   metaLeft.appendChild(providerEl);
   metaLeft.appendChild(latencyEl);
 
-  const labelEl = document.createElement('span');
-  labelEl.className = 'routing-label';
-  labelEl.textContent = 'Proof of Routing';
+  const metaRight = document.createElement('div');
+  metaRight.className = 'routing-actions';
+
+  const copyResponseBtn = document.createElement('button');
+  copyResponseBtn.type = 'button';
+  copyResponseBtn.className = 'copy-response-btn';
+  copyResponseBtn.textContent = 'Copiar';
+  copyResponseBtn.hidden = !isStatic;
+
+  const labelWrap = document.createElement('div');
+  labelWrap.className = 'routing-label-wrap';
+
+  const labelBtn = document.createElement('button');
+  labelBtn.type = 'button';
+  labelBtn.className = 'routing-label-btn';
+  labelBtn.textContent = 'Proof of Routing';
+  labelBtn.title = initialProvider
+    ? `${initialProvider}${initialLatency !== null ? ` · ${initialLatency} ms` : ''}`
+    : 'Proof of Routing';
+
+  labelWrap.appendChild(labelBtn);
+  metaRight.appendChild(copyResponseBtn);
+  metaRight.appendChild(labelWrap);
 
   header.appendChild(metaLeft);
-  header.appendChild(labelEl);
+  header.appendChild(metaRight);
 
   const contentEl = document.createElement('div');
   contentEl.className = 'assistant-content';
@@ -466,16 +554,81 @@ function createAssistantBubble({ initialProvider = 'Conectando...', initialLaten
     `;
   }
 
+  const contradictionsEl = document.createElement('div');
+  contradictionsEl.className = 'contradictions-box';
+  contradictionsEl.hidden = true;
+
+  const disputeEl = document.createElement('div');
+  disputeEl.className = 'dispute-box';
+  disputeEl.hidden = true;
+
+  const routingSourcesEl = document.createElement('div');
+  routingSourcesEl.className = 'routing-sources';
+
   const routingNoteEl = document.createElement('div');
   routingNoteEl.className = 'routing-note';
 
   bubble.appendChild(header);
   bubble.appendChild(contentEl);
+  bubble.appendChild(contradictionsEl);
+  bubble.appendChild(disputeEl);
+  bubble.appendChild(routingSourcesEl);
   bubble.appendChild(routingNoteEl);
   row.appendChild(bubble);
   messagesWrapper.appendChild(row);
 
-  return { bubbleEl: bubble, contentEl, providerEl, latencyEl, routingNoteEl };
+  return {
+    bubbleEl: bubble,
+    metaLeft,
+    contentEl,
+    providerEl,
+    latencyEl,
+    labelBtn,
+    contradictionsEl,
+    disputeEl,
+    routingNoteEl,
+    routingSourcesEl,
+    copyResponseBtn,
+  };
+}
+
+function wireCopyResponseButton(btn, getText) {
+  if (!btn) return;
+  btn.hidden = false;
+  btn.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(getText() || '');
+      btn.textContent = 'Copiado';
+      btn.classList.add('copied');
+      setTimeout(() => {
+        btn.textContent = 'Copiar';
+        btn.classList.remove('copied');
+      }, 1800);
+    } catch {
+      showDockNotice('No se pudo copiar la respuesta.');
+    }
+  };
+}
+
+function renderGroundingSources(container, sources) {
+  if (!container || !Array.isArray(sources) || sources.length === 0) return;
+  container.innerHTML = '';
+
+  const label = document.createElement('span');
+  label.className = 'sources-label';
+  label.textContent = 'Fuentes';
+  container.appendChild(label);
+
+  sources.forEach((src) => {
+    if (!src || typeof src.uri !== 'string' || !/^https?:\/\//i.test(src.uri)) return;
+    const link = document.createElement('a');
+    link.className = 'source-link';
+    link.href = src.uri;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.textContent = src.title || src.uri;
+    container.appendChild(link);
+  });
 }
 
 function scrollToBottom() {
@@ -514,12 +667,34 @@ async function handleSend() {
   attachedImages = [];
   renderImagePreviews();
 
-  const { contentEl, providerEl, latencyEl, routingNoteEl } = createAssistantBubble();
+  const {
+    metaLeft,
+    contentEl,
+    providerEl,
+    latencyEl,
+    labelBtn,
+    contradictionsEl,
+    disputeEl,
+    routingNoteEl,
+    routingSourcesEl,
+    copyResponseBtn,
+  } = createAssistantBubble();
   scrollToBottom();
+
+  let renderRafId = null;
 
   try {
     activeStreamController = new AbortController();
-    const response = await fetch('/api/chat', {
+    let detectedTimezone = 'UTC';
+    try {
+      detectedTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+    } catch {
+      detectedTimezone = 'UTC';
+    }
+    const detectedLocale =
+      typeof navigator !== 'undefined' && navigator.language ? navigator.language : 'es-DO';
+
+    const response = await apiFetch('/api/chat', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -529,12 +704,24 @@ async function handleSend() {
         mode: modeSelector.value,
         session_id: activeSessionId,
         images: sentImages.length > 0 ? sentImages : null,
+        timezone: detectedTimezone,
+        locale: detectedLocale,
       }),
       signal: activeStreamController.signal,
     });
 
     if (!response.ok || !response.body) {
-      throw new Error(`HTTP ${response.status}`);
+      let detail = '';
+      try {
+        const errPayload = await response.json();
+        detail = errPayload?.detail || '';
+      } catch {
+        detail = '';
+      }
+      const httpErr = new Error(detail || `HTTP ${response.status}`);
+      httpErr.isServerResponse = true;
+      httpErr.statusCode = response.status;
+      throw httpErr;
     }
 
     const reader = response.body.getReader();
@@ -542,6 +729,17 @@ async function handleSend() {
     let sseBuffer = '';
     let accumulatedText = '';
     let isFirstChunk = true;
+    let shouldDelayedMemoryRefresh = false;
+
+    const scheduleRender = () => {
+      if (renderRafId !== null) return;
+      renderRafId = requestAnimationFrame(() => {
+        renderRafId = null;
+        contentEl.innerHTML = sanitizeMarkdown(accumulatedText);
+        enhanceCodeBlocks(contentEl);
+        scrollToBottom();
+      });
+    };
 
     while (true) {
       const { done, value } = await reader.read();
@@ -558,7 +756,11 @@ async function handleSend() {
         try {
           const event = JSON.parse(line.slice(6));
 
-          if (event.type === 'connecting') {
+          if (event.type === 'researching') {
+            providerEl.className = 'routing-provider researching';
+            providerEl.textContent = 'Investigando en la web…';
+            latencyEl.textContent = '';
+          } else if (event.type === 'connecting') {
             providerEl.className = `routing-provider ${getProviderClass(event.provider)}`;
             providerEl.textContent = `Conectando · ${event.provider}`;
             latencyEl.textContent = '';
@@ -569,21 +771,55 @@ async function handleSend() {
           } else if (event.type === 'chunk') {
             if (isFirstChunk) {
               contentEl.innerHTML = '';
+              contentEl.classList.add('streaming');
               isFirstChunk = false;
             }
             accumulatedText += event.text;
-            contentEl.innerHTML = sanitizeMarkdown(accumulatedText);
-            scrollToBottom();
+            scheduleRender();
           } else if (event.type === 'done') {
+            if (renderRafId !== null) {
+              cancelAnimationFrame(renderRafId);
+              renderRafId = null;
+            }
+            contentEl.classList.remove('streaming');
+            const finalBody = event.full_text || accumulatedText;
+            contentEl.innerHTML = sanitizeMarkdown(finalBody);
+            enhanceCodeBlocks(contentEl);
+
             providerEl.className = `routing-provider ${getProviderClass(event.provider)}`;
             providerEl.textContent = event.provider;
             latencyEl.textContent = `· ${event.latency_ms} ms`;
-            enhanceCodeBlocks(contentEl);
+            if (labelBtn) {
+              const techInfo = `${event.provider} · ${event.latency_ms} ms`;
+              labelBtn.title = techInfo;
+              labelBtn.onclick = () => {
+                labelBtn.textContent =
+                  labelBtn.textContent === 'Proof of Routing' ? techInfo : 'Proof of Routing';
+              };
+            }
+
+            if (event.verification && event.verification.showUi !== false) {
+              shouldDelayedMemoryRefresh = true;
+              renderVerificationHeader(metaLeft, providerEl, latencyEl, event.verification);
+              renderContradictionsBox(contradictionsEl, event.verification.contradictions);
+              renderDisputeBox(disputeEl, event.verification.disputedEntry);
+            }
+
+            wireCopyResponseButton(copyResponseBtn, () => finalBody);
+
+            if (Array.isArray(event.sources) && event.sources.length > 0) {
+              renderGroundingSources(routingSourcesEl, event.sources);
+            }
 
             if (event.failover_note) {
               routingNoteEl.innerHTML = sanitizeMarkdown(event.failover_note);
             }
           } else if (event.type === 'error') {
+            if (renderRafId !== null) {
+              cancelAnimationFrame(renderRafId);
+              renderRafId = null;
+            }
+            contentEl.classList.remove('streaming');
             contentEl.innerHTML = `<div class="error-inline">${escapeHTML(event.message)}</div>`;
           }
         } catch {
@@ -593,13 +829,27 @@ async function handleSend() {
     }
 
     await fetchSessions(sessionSearchInput.value);
+    if (!sessionsCache.some((s) => s.session_id === activeSessionId)) {
+      setTimeout(() => fetchSessions(sessionSearchInput.value), 350);
+    }
     fetchTelemetry();
+    fetchKnowledgeCount();
+    if (shouldDelayedMemoryRefresh) {
+      setTimeout(fetchKnowledgeCount, 2800);
+    }
   } catch (err) {
+    if (renderRafId !== null) {
+      cancelAnimationFrame(renderRafId);
+      renderRafId = null;
+    }
+    contentEl.classList.remove('streaming');
     if (err && err.name === 'AbortError') {
       return;
     }
-    contentEl.innerHTML =
-      '<div class="error-inline">Error de conexión con el motor Nova. Verifica tu red o la disponibilidad del servidor.</div>';
+    const errText = err && err.isServerResponse && err.message
+      ? `Error del servidor (${err.statusCode || 'API'}): ${err.message}`
+      : 'Error de conexión con el motor Nova. Verifica tu red o la disponibilidad del servidor.';
+    contentEl.innerHTML = `<div class="error-inline">${escapeHTML(errText)}</div>`;
   } finally {
     activeStreamController = null;
     isStreaming = false;
@@ -724,7 +974,7 @@ if (clearHistoryBtn) {
 
     // 3. Notificar al backend en segundo plano
     try {
-      await fetch('/api/sessions', {
+      await apiFetch('/api/sessions', {
         method: 'DELETE',
       });
     } catch {
@@ -744,7 +994,7 @@ sessionSearchInput.addEventListener('input', () => {
 async function fetchSessions(query = '') {
   try {
     const qs = query.trim() ? `?q=${encodeURIComponent(query.trim())}` : '';
-    const res = await fetch(`/api/sessions${qs}`);
+    const res = await apiFetch(`/api/sessions${qs}`);
     if (!res.ok) return;
     const data = await res.json();
     const rawSessions = Array.isArray(data.sessions) ? data.sessions : [];
@@ -830,9 +1080,9 @@ async function deleteChatSession(sid) {
 
   showDockNotice('Conversación eliminada.');
 
-  // 4. Notificar al backend para que elimine en memoria y Supabase
+  // 4. Notificar al backend para que elimine en Turso
   try {
-    await fetch(`/api/sessions/${encodeURIComponent(sid)}`, {
+    await apiFetch(`/api/sessions/${encodeURIComponent(sid)}`, {
       method: 'DELETE',
     });
   } catch (err) {
@@ -851,7 +1101,7 @@ async function loadSessionHistory(sess) {
   }
 
   try {
-    const res = await fetch(`/api/history?session_id=${encodeURIComponent(sess.session_id)}`);
+    const res = await apiFetch(`/api/history?session_id=${encodeURIComponent(sess.session_id)}`);
     if (!res.ok) return;
     const data = await res.json();
     const entries = Array.isArray(data.history) ? data.history : [];
@@ -870,13 +1120,15 @@ async function loadSessionHistory(sess) {
       if (deleteActiveChatBtn) deleteActiveChatBtn.hidden = false;
       entries.forEach((entry) => {
         renderUserMessage(entry.message);
-        const { contentEl } = createAssistantBubble({
+        const { contentEl, copyResponseBtn } = createAssistantBubble({
           initialProvider: entry.provider || 'Nova',
           initialLatency: entry.latency_ms ?? null,
           isStatic: true,
         });
-        contentEl.innerHTML = sanitizeMarkdown(entry.response || '');
+        const responseText = entry.response || '';
+        contentEl.innerHTML = sanitizeMarkdown(responseText);
         enhanceCodeBlocks(contentEl);
+        wireCopyResponseButton(copyResponseBtn, () => responseText);
       });
     }
 
@@ -890,7 +1142,7 @@ async function loadSessionHistory(sess) {
 // ── Health & Telemetry Polling ───────────────────────────────────────────────
 async function fetchHealth() {
   try {
-    const res = await fetch('/api/health');
+    const res = await apiFetch('/api/health');
     if (!res.ok) return;
     const data = await res.json();
     const cfg = data.providers_configured || {};
@@ -916,7 +1168,7 @@ function applyChannelState(topbarEl, drawerEl, isConfigured) {
 
 async function fetchTelemetry() {
   try {
-    const res = await fetch('/api/telemetry');
+    const res = await apiFetch('/api/telemetry');
     if (!res.ok) return;
     const data = await res.json();
 
@@ -971,8 +1223,577 @@ async function fetchTelemetry() {
   }
 }
 
+// ── Capa Crítica: Indicador de Confianza + Disputas + Gestor de Memoria ─────
+const memoryOpenBtn = $('memory-open-btn');
+const memoryCountNum = $('memory-count-num');
+const knowledgeModalBackdrop = $('knowledge-modal-backdrop');
+const knowledgeCloseBtn = $('knowledge-close-btn');
+const knowledgeSummaryMeta = $('knowledge-summary-meta');
+const knowledgeCapacityWarning = $('knowledge-capacity-warning');
+const knowledgeSearchInput = $('knowledge-search-input');
+const knowledgeTabs = $('knowledge-tabs');
+const knowledgeList = $('knowledge-list');
+const knowledgeBudgetMeta = $('knowledge-budget-meta');
+const knowledgeClearBtn = $('knowledge-clear-btn');
+const knowledgeClearConfirm = $('knowledge-clear-confirm');
+const knowledgeClearYesBtn = $('knowledge-clear-yes-btn');
+const knowledgeClearNoBtn = $('knowledge-clear-no-btn');
+
+let activeKnowledgeFilter = 'all';
+let knowledgeSearchTimer = null;
+
+function renderVerificationHeader(metaLeft, providerEl, latencyEl, verification) {
+  if (!metaLeft || !verification) return;
+  providerEl.hidden = true;
+  latencyEl.hidden = true;
+
+  const existing = metaLeft.querySelector('.verification-status');
+  if (existing) existing.remove();
+
+  const tier = ['high', 'medium', 'low', 'disputed'].includes(verification.tier)
+    ? verification.tier
+    : 'medium';
+
+  const statusWrap = document.createElement('span');
+  statusWrap.className = `verification-status ${tier}`;
+
+  const labelSpan = document.createElement('span');
+  labelSpan.textContent = verification.label || 'Verificado';
+
+  const sepSpan = document.createElement('span');
+  sepSpan.className = 'routing-meta-sep';
+  sepSpan.textContent = '·';
+
+  const pctSpan = document.createElement('span');
+  pctSpan.className = 'verification-pct';
+  const pct = Math.round((Number(verification.confidence) || 0) * 100);
+  pctSpan.textContent = `${pct}%`;
+
+  statusWrap.appendChild(labelSpan);
+  statusWrap.appendChild(sepSpan);
+  statusWrap.appendChild(pctSpan);
+  metaLeft.appendChild(statusWrap);
+}
+
+function renderContradictionsBox(container, contradictions) {
+  if (!container) return;
+  container.innerHTML = '';
+  if (!Array.isArray(contradictions) || contradictions.length === 0) {
+    container.hidden = true;
+    return;
+  }
+
+  container.hidden = false;
+  const title = document.createElement('div');
+  title.className = 'contradictions-title';
+  title.textContent = 'Fuentes con divergencias detectadas';
+  container.appendChild(title);
+
+  const list = document.createElement('ul');
+  list.className = 'contradiction-list';
+  contradictions.slice(0, 3).forEach((c) => {
+    const li = document.createElement('li');
+    li.className = 'contradiction-item';
+
+    const srcs = document.createElement('div');
+    srcs.className = 'contradiction-sources';
+    srcs.textContent = `${c.sourceA || 'Fuente A'} vs ${c.sourceB || 'Fuente B'}`;
+
+    const detail = document.createElement('div');
+    detail.textContent = c.resolution || `${c.claimA || ''} / ${c.claimB || ''}`;
+
+    li.appendChild(srcs);
+    li.appendChild(detail);
+    list.appendChild(li);
+  });
+  container.appendChild(list);
+}
+
+function renderDisputeBox(container, disputedEntry) {
+  if (!container) return;
+  container.innerHTML = '';
+  if (!disputedEntry || !disputedEntry.id) {
+    container.hidden = true;
+    return;
+  }
+
+  container.hidden = false;
+  const title = document.createElement('div');
+  title.className = 'dispute-title';
+  title.textContent = 'Corrección en disputa';
+  container.appendChild(title);
+
+  const desc = document.createElement('div');
+  desc.className = 'dispute-desc';
+  desc.textContent = `Tu nota guardada ("${disputedEntry.statement}") difiere de evidencia web reciente (${disputedEntry.disputeReason || 'conflicto detectado'}).`;
+  container.appendChild(desc);
+
+  const actions = document.createElement('div');
+  actions.className = 'dispute-actions';
+
+  const confirmBtn = document.createElement('button');
+  confirmBtn.type = 'button';
+  confirmBtn.className = 'dispute-btn primary';
+  confirmBtn.textContent = 'Confirmar mi dato';
+
+  const acceptBtn = document.createElement('button');
+  acceptBtn.type = 'button';
+  acceptBtn.className = 'dispute-btn';
+  acceptBtn.textContent = 'Aceptar dato web';
+
+  const handleResolve = async (action) => {
+    confirmBtn.disabled = true;
+    acceptBtn.disabled = true;
+    try {
+      const res = await apiFetch(`/api/knowledge/${encodeURIComponent(disputedEntry.id)}/resolve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action }),
+      });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      actions.innerHTML = '';
+      const resolvedNote = document.createElement('div');
+      resolvedNote.className = 'dispute-resolved-note';
+      resolvedNote.textContent =
+        action === 'confirm_user'
+          ? 'Tu corrección fue confirmada y conservada en memoria.'
+          : 'Se actualizó la memoria con el dato verificado en la web.';
+      actions.appendChild(resolvedNote);
+      fetchKnowledgeCount();
+    } catch {
+      confirmBtn.disabled = false;
+      acceptBtn.disabled = false;
+      showDockNotice('No se pudo resolver la disputa en este momento.');
+    }
+  };
+
+  confirmBtn.addEventListener('click', () => handleResolve('confirm_user'));
+  acceptBtn.addEventListener('click', () => handleResolve('accept_web'));
+
+  actions.appendChild(confirmBtn);
+  actions.appendChild(acceptBtn);
+  container.appendChild(actions);
+}
+
+async function fetchKnowledgeCount() {
+  if (!memoryCountNum) return;
+  try {
+    const res = await apiFetch('/api/knowledge?filter=all');
+    if (!res.ok) return;
+    const data = await res.json();
+    const count = Number(data.totalActive ?? (Array.isArray(data.entries) ? data.entries.length : 0));
+    memoryCountNum.textContent = String(count);
+  } catch {
+    // Silencioso
+  }
+}
+
+function openKnowledgeModal() {
+  if (!knowledgeModalBackdrop) return;
+  knowledgeModalBackdrop.hidden = false;
+  if (knowledgeClearConfirm) knowledgeClearConfirm.hidden = true;
+  if (knowledgeClearBtn) knowledgeClearBtn.hidden = false;
+  if (window.innerWidth <= 768) setSidebarOpen(false);
+  fetchKnowledgeList();
+  if (knowledgeSearchInput) knowledgeSearchInput.focus();
+}
+
+function closeKnowledgeModal() {
+  if (!knowledgeModalBackdrop) return;
+  knowledgeModalBackdrop.hidden = true;
+  if (memoryOpenBtn) memoryOpenBtn.focus();
+}
+
+async function fetchKnowledgeList() {
+  if (!knowledgeList) return;
+  knowledgeList.innerHTML = '';
+  const loadingMsg = document.createElement('div');
+  loadingMsg.className = 'knowledge-state-msg';
+  loadingMsg.textContent = 'Cargando memoria aprendida…';
+  knowledgeList.appendChild(loadingMsg);
+
+  try {
+    const q = knowledgeSearchInput ? knowledgeSearchInput.value.trim() : '';
+    const params = new URLSearchParams({ filter: activeKnowledgeFilter });
+    if (q) params.set('q', q);
+
+    const res = await apiFetch(`/api/knowledge?${params.toString()}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+
+    const entries = Array.isArray(data.entries) ? data.entries : [];
+    const totalActive = Number(data.totalActive ?? entries.length);
+    if (memoryCountNum) memoryCountNum.textContent = String(totalActive);
+    if (knowledgeSummaryMeta) {
+      knowledgeSummaryMeta.textContent =
+        totalActive === 1 ? '1 hecho vigente' : `${totalActive} hechos vigentes`;
+    }
+
+    if (knowledgeCapacityWarning) {
+      if (data.vectorCapacityWarning) {
+        knowledgeCapacityWarning.hidden = false;
+        knowledgeCapacityWarning.textContent = `Capacidad de escaneo vectorial cerca del límite (${totalActive}/${data.vectorLimit || 2000}).${
+          data.vectorPrefiltered ? ' Pre-filtro FTS5 activo.' : ''
+        }`;
+      } else {
+        knowledgeCapacityWarning.hidden = true;
+        knowledgeCapacityWarning.textContent = '';
+      }
+    }
+
+    if (knowledgeBudgetMeta && data.budget) {
+      const b = data.budget;
+      knowledgeBudgetMeta.textContent = `Consultas web hoy: ${b.searchesUsed}/${b.searchesMax} · Juez crítico: ${b.judgeCallsUsed}/${b.judgeCallsMax}`;
+    }
+
+    renderKnowledgeList(entries);
+  } catch {
+    knowledgeList.innerHTML = '';
+    const errBox = document.createElement('div');
+    errBox.className = 'knowledge-state-msg';
+
+    const msg = document.createElement('span');
+    msg.textContent = 'No se pudo cargar la memoria aprendida.';
+    const retryBtn = document.createElement('button');
+    retryBtn.type = 'button';
+    retryBtn.className = 'knowledge-retry-btn';
+    retryBtn.textContent = 'Reintentar';
+    retryBtn.addEventListener('click', fetchKnowledgeList);
+
+    errBox.appendChild(msg);
+    errBox.appendChild(retryBtn);
+    knowledgeList.appendChild(errBox);
+  }
+}
+
+function renderKnowledgeList(entries) {
+  if (!knowledgeList) return;
+  knowledgeList.innerHTML = '';
+
+  if (entries.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'knowledge-state-msg';
+    empty.textContent =
+      knowledgeSearchInput && knowledgeSearchInput.value.trim()
+        ? 'No hay hechos guardados que coincidan con tu búsqueda.'
+        : 'Aún no hay conocimiento guardado en esta categoría.';
+    knowledgeList.appendChild(empty);
+    return;
+  }
+
+  entries.forEach((entry) => {
+    const item = document.createElement('article');
+    item.className = 'knowledge-item';
+
+    const head = document.createElement('div');
+    head.className = 'knowledge-item-head';
+
+    const meta = document.createElement('div');
+    meta.className = 'knowledge-item-meta';
+
+    const tierSpan = document.createElement('span');
+    const tier = ['high', 'medium', 'low', 'disputed'].includes(entry.derivedTier)
+      ? entry.derivedTier
+      : 'medium';
+    tierSpan.className = `knowledge-item-tier ${tier}`;
+    tierSpan.textContent = entry.derivedLabel || 'Guardado';
+
+    const sep1 = document.createElement('span');
+    sep1.textContent = '·';
+
+    const pctSpan = document.createElement('span');
+    pctSpan.textContent = `${Math.round((Number(entry.confidence) || 0) * 100)}%`;
+
+    const sep2 = document.createElement('span');
+    sep2.textContent = '·';
+
+    const topicSpan = document.createElement('span');
+    topicSpan.textContent = entry.topicKey || 'hecho';
+
+    const sep3 = document.createElement('span');
+    sep3.textContent = '·';
+
+    const dateSpan = document.createElement('span');
+    dateSpan.textContent = typeof entry.updatedAt === 'string' ? entry.updatedAt.slice(0, 10) : '';
+
+    meta.appendChild(tierSpan);
+    meta.appendChild(sep1);
+    meta.appendChild(pctSpan);
+    meta.appendChild(sep2);
+    meta.appendChild(topicSpan);
+    meta.appendChild(sep3);
+    meta.appendChild(dateSpan);
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'knowledge-delete-btn';
+    delBtn.textContent = 'Eliminar';
+    delBtn.setAttribute('aria-label', `Eliminar recuerdo sobre ${entry.topicKey || 'hecho'}`);
+    delBtn.addEventListener('click', async () => {
+      delBtn.disabled = true;
+      try {
+        const res = await apiFetch(`/api/knowledge/${encodeURIComponent(entry.id)}`, {
+          method: 'DELETE',
+        });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        await fetchKnowledgeList();
+      } catch {
+        delBtn.disabled = false;
+        showDockNotice('No se pudo eliminar este registro de memoria.');
+      }
+    });
+
+    head.appendChild(meta);
+    head.appendChild(delBtn);
+
+    const stmt = document.createElement('p');
+    stmt.className = 'knowledge-item-statement';
+    stmt.textContent = entry.statement || '';
+
+    item.appendChild(head);
+    item.appendChild(stmt);
+
+    if (entry.disputed && entry.disputeContext) {
+      const disputePanel = document.createElement('div');
+      disputePanel.className = 'knowledge-item-dispute';
+
+      const disputeText = document.createElement('div');
+      disputeText.textContent = `Conflicto con ${entry.disputeContext.webSource || 'fuente web'}: "${entry.disputeContext.webClaim || ''}"`;
+
+      const disputeActions = document.createElement('div');
+      disputeActions.className = 'dispute-actions';
+
+      const keepBtn = document.createElement('button');
+      keepBtn.type = 'button';
+      keepBtn.className = 'dispute-btn primary';
+      keepBtn.textContent = 'Confirmar mi dato';
+
+      const webBtn = document.createElement('button');
+      webBtn.type = 'button';
+      webBtn.className = 'dispute-btn';
+      webBtn.textContent = 'Aceptar dato web';
+
+      const resolveItem = async (action) => {
+        keepBtn.disabled = true;
+        webBtn.disabled = true;
+        try {
+          const res = await apiFetch(`/api/knowledge/${encodeURIComponent(entry.id)}/resolve`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action }),
+          });
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          await fetchKnowledgeList();
+        } catch {
+          keepBtn.disabled = false;
+          webBtn.disabled = false;
+          showDockNotice('Error al resolver disputa.');
+        }
+      };
+
+      keepBtn.addEventListener('click', () => resolveItem('confirm_user'));
+      webBtn.addEventListener('click', () => resolveItem('accept_web'));
+
+      disputeActions.appendChild(keepBtn);
+      disputeActions.appendChild(webBtn);
+      disputePanel.appendChild(disputeText);
+      disputePanel.appendChild(disputeActions);
+      item.appendChild(disputePanel);
+    }
+
+    if (Array.isArray(entry.evidenceUrls) && entry.evidenceUrls.length > 0) {
+      const actionsRow = document.createElement('div');
+      actionsRow.className = 'knowledge-item-actions';
+
+      const linksWrap = document.createElement('div');
+      linksWrap.className = 'knowledge-item-links';
+      entry.evidenceUrls.slice(0, 3).forEach((rawUrl) => {
+        if (typeof rawUrl !== 'string' || !/^https?:\/\//i.test(rawUrl)) return;
+        const a = document.createElement('a');
+        a.className = 'knowledge-item-link';
+        a.href = rawUrl;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        try {
+          a.textContent = new URL(rawUrl).hostname.replace(/^www\./, '');
+        } catch {
+          a.textContent = rawUrl;
+        }
+        linksWrap.appendChild(a);
+      });
+      actionsRow.appendChild(linksWrap);
+      item.appendChild(actionsRow);
+    }
+
+    knowledgeList.appendChild(item);
+  });
+}
+
+if (memoryOpenBtn) {
+  memoryOpenBtn.addEventListener('click', openKnowledgeModal);
+}
+if (knowledgeCloseBtn) {
+  knowledgeCloseBtn.addEventListener('click', closeKnowledgeModal);
+}
+if (knowledgeModalBackdrop) {
+  knowledgeModalBackdrop.addEventListener('click', (e) => {
+    if (e.target === knowledgeModalBackdrop) closeKnowledgeModal();
+  });
+}
+if (knowledgeSearchInput) {
+  knowledgeSearchInput.addEventListener('input', () => {
+    clearTimeout(knowledgeSearchTimer);
+    knowledgeSearchTimer = setTimeout(fetchKnowledgeList, 160);
+  });
+}
+if (knowledgeTabs) {
+  knowledgeTabs.querySelectorAll('.knowledge-tab').forEach((tabBtn) => {
+    tabBtn.addEventListener('click', () => {
+      const nextFilter = tabBtn.getAttribute('data-filter') || 'all';
+      activeKnowledgeFilter = nextFilter;
+      knowledgeTabs.querySelectorAll('.knowledge-tab').forEach((btn) => {
+        const isSelected = btn === tabBtn;
+        btn.classList.toggle('active', isSelected);
+        btn.setAttribute('aria-selected', String(isSelected));
+      });
+      fetchKnowledgeList();
+    });
+  });
+}
+if (knowledgeClearBtn && knowledgeClearConfirm && knowledgeClearYesBtn && knowledgeClearNoBtn) {
+  knowledgeClearBtn.addEventListener('click', () => {
+    knowledgeClearBtn.hidden = true;
+    knowledgeClearConfirm.hidden = false;
+  });
+  knowledgeClearNoBtn.addEventListener('click', () => {
+    knowledgeClearConfirm.hidden = true;
+    knowledgeClearBtn.hidden = false;
+  });
+  knowledgeClearYesBtn.addEventListener('click', async () => {
+    knowledgeClearYesBtn.disabled = true;
+    try {
+      const res = await apiFetch('/api/knowledge', { method: 'DELETE' });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      knowledgeClearConfirm.hidden = true;
+      knowledgeClearBtn.hidden = false;
+      knowledgeClearYesBtn.disabled = false;
+      await fetchKnowledgeList();
+      showDockNotice('Tus correcciones guardadas fueron eliminadas.');
+    } catch {
+      knowledgeClearYesBtn.disabled = false;
+      showDockNotice('No se pudo limpiar la memoria en este momento.');
+    }
+  });
+}
+
+// ── Modal Ajustes BYOK (localStorage) ────────────────────────────────────────
+const settingsOpenBtn = $('settings-open-btn');
+const settingsModalBackdrop = $('settings-modal-backdrop');
+const settingsCloseBtn = $('settings-close-btn');
+const settingsForm = $('settings-form');
+const settingsClearBtn = $('settings-clear-btn');
+const byokActiveCount = $('byok-active-count');
+const byokGeminiInput = $('byok-gemini-input');
+const byokGroqInput = $('byok-groq-input');
+const byokOpenRouterInput = $('byok-openrouter-input');
+const byokGeminiStatus = $('byok-gemini-status');
+const byokGroqStatus = $('byok-groq-status');
+const byokOpenRouterStatus = $('byok-openrouter-status');
+
+function syncByokStatusUI() {
+  const keys = loadByokKeys();
+  const pairs = [
+    [byokGeminiInput, byokGeminiStatus, keys.geminiKey],
+    [byokGroqInput, byokGroqStatus, keys.groqKey],
+    [byokOpenRouterInput, byokOpenRouterStatus, keys.openrouterKey],
+  ];
+
+  let count = 0;
+  pairs.forEach(([inputEl, statusEl, val]) => {
+    const hasVal = Boolean(val);
+    if (hasVal) count++;
+    if (inputEl && document.activeElement !== inputEl) {
+      inputEl.value = val;
+    }
+    if (statusEl) {
+      statusEl.textContent = hasVal ? 'Guardada en este navegador' : 'Usando servidor / Sin clave';
+      statusEl.classList.toggle('saved', hasVal);
+    }
+  });
+
+  if (byokActiveCount) {
+    byokActiveCount.textContent = count > 0 ? `${count}/3` : 'BYOK';
+  }
+}
+
+function openSettingsModal() {
+  if (!settingsModalBackdrop) return;
+  syncByokStatusUI();
+  settingsModalBackdrop.hidden = false;
+  if (window.innerWidth <= 768) setSidebarOpen(false);
+  if (byokGeminiInput) byokGeminiInput.focus();
+}
+
+function closeSettingsModal() {
+  if (!settingsModalBackdrop) return;
+  settingsModalBackdrop.hidden = true;
+  if (settingsOpenBtn) settingsOpenBtn.focus();
+}
+
+if (settingsOpenBtn) {
+  settingsOpenBtn.addEventListener('click', openSettingsModal);
+}
+if (settingsCloseBtn) {
+  settingsCloseBtn.addEventListener('click', closeSettingsModal);
+}
+if (settingsModalBackdrop) {
+  settingsModalBackdrop.addEventListener('click', (e) => {
+    if (e.target === settingsModalBackdrop) closeSettingsModal();
+  });
+}
+
+document.querySelectorAll('.settings-toggle-vis-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const targetId = btn.getAttribute('data-target');
+    const inputEl = targetId ? $(targetId) : null;
+    if (!inputEl) return;
+    const isHidden = inputEl.type === 'password';
+    inputEl.type = isHidden ? 'text' : 'password';
+    btn.textContent = isHidden ? 'Ocultar' : 'Ver';
+  });
+});
+
+if (settingsForm) {
+  settingsForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    saveByokKeys({
+      geminiKey: byokGeminiInput ? byokGeminiInput.value : '',
+      groqKey: byokGroqInput ? byokGroqInput.value : '',
+      openrouterKey: byokOpenRouterInput ? byokOpenRouterInput.value : '',
+    });
+    syncByokStatusUI();
+    closeSettingsModal();
+    await fetchHealth();
+    showDockNotice('Ajustes BYOK guardados en este navegador.');
+  });
+}
+
+if (settingsClearBtn) {
+  settingsClearBtn.addEventListener('click', async () => {
+    clearByokKeys();
+    if (byokGeminiInput) byokGeminiInput.value = '';
+    if (byokGroqInput) byokGroqInput.value = '';
+    if (byokOpenRouterInput) byokOpenRouterInput.value = '';
+    syncByokStatusUI();
+    await fetchHealth();
+    showDockNotice('Claves BYOK eliminadas del navegador.');
+  });
+}
+
 // ── Boot Initialization ──────────────────────────────────────────────────────
+syncByokStatusUI();
 fetchHealth();
+fetchKnowledgeCount();
 startTypewriter();
 fetchSessions().then(() => {
   if (activeSessionId && !isSessionDeleted(activeSessionId)) {
