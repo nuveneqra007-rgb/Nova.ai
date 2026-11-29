@@ -583,6 +583,15 @@ async function handleSend() {
 
   try {
     activeStreamController = new AbortController();
+    let detectedTimezone = 'UTC';
+    try {
+      detectedTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+    } catch {
+      detectedTimezone = 'UTC';
+    }
+    const detectedLocale =
+      typeof navigator !== 'undefined' && navigator.language ? navigator.language : 'es-DO';
+
     const response = await fetch('/api/chat', {
       method: 'POST',
       headers: {
@@ -593,6 +602,8 @@ async function handleSend() {
         mode: modeSelector.value,
         session_id: activeSessionId,
         images: sentImages.length > 0 ? sentImages : null,
+        timezone: detectedTimezone,
+        locale: detectedLocale,
       }),
       signal: activeStreamController.signal,
     });

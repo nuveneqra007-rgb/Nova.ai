@@ -14,6 +14,7 @@ import {
   isValidId,
 } from './src/memory.ts';
 import { routeAndStream } from './src/router.ts';
+import { isValidTimeZone } from './src/context.ts';
 import { telemetry } from './src/telemetry.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -293,6 +294,8 @@ apiRouter.post('/chat', async (req, res) => {
     session_id?: unknown;
     chat_id?: unknown;
     images?: unknown;
+    timezone?: unknown;
+    locale?: unknown;
   };
 
   const rawMessage = typeof body?.message === 'string' ? body.message : '';
@@ -345,6 +348,14 @@ apiRouter.post('/chat', async (req, res) => {
     return;
   }
 
+  const rawTimezone = typeof body?.timezone === 'string' ? body.timezone.trim() : '';
+  const timezone = isValidTimeZone(rawTimezone) ? rawTimezone : 'UTC';
+  const rawLocale = typeof body?.locale === 'string' ? body.locale.trim() : '';
+  const locale =
+    /^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})*$/.test(rawLocale) && rawLocale.length <= 24
+      ? rawLocale
+      : 'es-DO';
+
   const chatHistory = await getHistory(rawSessionId, userId, 6);
 
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -369,6 +380,8 @@ apiRouter.post('/chat', async (req, res) => {
       mode,
       history: chatHistory,
       images,
+      timezone,
+      locale,
       signal: abortController.signal,
     })) {
       if (abortController.signal.aborted) break;

@@ -111,6 +111,8 @@ async function* callGemini(params: {
   images: string[] | null;
   classification: PromptClassification;
   mode: string;
+  timezone?: string;
+  locale?: string;
   sourcesOut: GroundingSource[];
   getWebFallback: () => Promise<LiveWebContext | null>;
   signal?: AbortSignal;
@@ -120,7 +122,18 @@ async function* callGemini(params: {
     throw new Error('GEMINI_API_KEY no configurada');
   }
 
-  const { prompt, history, images, classification, mode, sourcesOut, getWebFallback, signal } = params;
+  const {
+    prompt,
+    history,
+    images,
+    classification,
+    mode,
+    timezone,
+    locale,
+    sourcesOut,
+    getWebFallback,
+    signal,
+  } = params;
 
   const ai = new GoogleGenAI({
     apiKey,
@@ -179,7 +192,7 @@ async function* callGemini(params: {
       }
     }
   }
-  const systemInstruction = buildSystemInstruction(classification, webBlock);
+  const systemInstruction = buildSystemInstruction(classification, webBlock, timezone, locale);
 
   for (const modelName of candidateModels) {
     if (signal?.aborted) break;
@@ -261,6 +274,8 @@ async function* callGroq(params: {
   history: HistoryEntry[];
   images: string[] | null;
   classification: PromptClassification;
+  timezone?: string;
+  locale?: string;
   sourcesOut: GroundingSource[];
   getWebFallback: () => Promise<LiveWebContext | null>;
   signal?: AbortSignal;
@@ -270,7 +285,17 @@ async function* callGroq(params: {
     throw new Error('GROQ_API_KEY no configurada');
   }
 
-  const { prompt, history, images, classification, sourcesOut, getWebFallback, signal } = params;
+  const {
+    prompt,
+    history,
+    images,
+    classification,
+    timezone,
+    locale,
+    sourcesOut,
+    getWebFallback,
+    signal,
+  } = params;
   let webBlock = '';
   if (classification.requiresLiveSearch && classification.intent === 'text') {
     const webCtx = await getWebFallback();
@@ -285,7 +310,7 @@ async function* callGroq(params: {
       }
     }
   }
-  const systemInstruction = buildSystemInstruction(classification, webBlock);
+  const systemInstruction = buildSystemInstruction(classification, webBlock, timezone, locale);
 
   const client = new Groq({ apiKey });
   const envMaxTokens = Number(process.env.GROQ_MAX_TOKENS) || 2000;
@@ -431,6 +456,8 @@ async function* callOpenRouter(params: {
   modelName?: string;
   history: HistoryEntry[];
   classification: PromptClassification;
+  timezone?: string;
+  locale?: string;
   sourcesOut: GroundingSource[];
   getWebFallback: () => Promise<LiveWebContext | null>;
   signal?: AbortSignal;
@@ -440,7 +467,17 @@ async function* callOpenRouter(params: {
     throw new Error('OPENROUTER_API_KEY no configurada');
   }
 
-  const { prompt, modelName, history, classification, sourcesOut, getWebFallback, signal } = params;
+  const {
+    prompt,
+    modelName,
+    history,
+    classification,
+    timezone,
+    locale,
+    sourcesOut,
+    getWebFallback,
+    signal,
+  } = params;
   let webBlock = '';
   if (classification.requiresLiveSearch && classification.intent === 'text') {
     const webCtx = await getWebFallback();
@@ -455,7 +492,7 @@ async function* callOpenRouter(params: {
       }
     }
   }
-  const systemInstruction = buildSystemInstruction(classification, webBlock);
+  const systemInstruction = buildSystemInstruction(classification, webBlock, timezone, locale);
 
   const isCode = classification.intent === 'code';
   const liveFree = await getLiveOpenRouterFreeModels();
@@ -611,9 +648,19 @@ export async function* routeAndStream(params: {
   mode?: string;
   history?: HistoryEntry[];
   images?: string[] | null;
+  timezone?: string;
+  locale?: string;
   signal?: AbortSignal;
 }): AsyncGenerator<RouterEvent, void, unknown> {
-  const { prompt, mode = 'auto', history = [], images = null, signal } = params;
+  const {
+    prompt,
+    mode = 'auto',
+    history = [],
+    images = null,
+    timezone = 'UTC',
+    locale = 'es-DO',
+    signal,
+  } = params;
   const failoverLog: Array<{ from_provider: string; error: string; latency_ms: number }> = [];
   const startTime = Date.now();
 
@@ -624,7 +671,7 @@ export async function* routeAndStream(params: {
   let webFallbackPromise: Promise<LiveWebContext | null> | null = null;
   const getWebFallback = (): Promise<LiveWebContext | null> => {
     if (!webFallbackPromise) {
-      webFallbackPromise = fetchLiveWebContext(prompt, signal);
+      webFallbackPromise = fetchLiveWebContext(prompt, { timezone, signal });
     }
     return webFallbackPromise;
   };
@@ -643,6 +690,8 @@ export async function* routeAndStream(params: {
             images,
             classification,
             mode,
+            timezone,
+            locale,
             sourcesOut: collectedSources,
             getWebFallback,
             signal,
@@ -656,6 +705,8 @@ export async function* routeAndStream(params: {
             history,
             images,
             classification,
+            timezone,
+            locale,
             sourcesOut: collectedSources,
             getWebFallback,
             signal,
@@ -669,6 +720,8 @@ export async function* routeAndStream(params: {
             modelName: 'openrouter/free',
             history,
             classification,
+            timezone,
+            locale,
             sourcesOut: collectedSources,
             getWebFallback,
             signal,
@@ -686,6 +739,8 @@ export async function* routeAndStream(params: {
             images: null,
             classification,
             mode,
+            timezone,
+            locale,
             sourcesOut: collectedSources,
             getWebFallback,
             signal,
@@ -699,6 +754,8 @@ export async function* routeAndStream(params: {
             history,
             images: null,
             classification,
+            timezone,
+            locale,
             sourcesOut: collectedSources,
             getWebFallback,
             signal,
@@ -711,6 +768,8 @@ export async function* routeAndStream(params: {
             prompt,
             history,
             classification,
+            timezone,
+            locale,
             sourcesOut: collectedSources,
             getWebFallback,
             signal,
@@ -728,6 +787,8 @@ export async function* routeAndStream(params: {
             images: null,
             classification,
             mode,
+            timezone,
+            locale,
             sourcesOut: collectedSources,
             getWebFallback,
             signal,
@@ -740,6 +801,8 @@ export async function* routeAndStream(params: {
             prompt,
             history,
             classification,
+            timezone,
+            locale,
             sourcesOut: collectedSources,
             getWebFallback,
             signal,
@@ -753,6 +816,8 @@ export async function* routeAndStream(params: {
             history,
             images: null,
             classification,
+            timezone,
+            locale,
             sourcesOut: collectedSources,
             getWebFallback,
             signal,
@@ -769,6 +834,8 @@ export async function* routeAndStream(params: {
             history,
             images: null,
             classification,
+            timezone,
+            locale,
             sourcesOut: collectedSources,
             getWebFallback,
             signal,
@@ -783,6 +850,8 @@ export async function* routeAndStream(params: {
             images: null,
             classification,
             mode,
+            timezone,
+            locale,
             sourcesOut: collectedSources,
             getWebFallback,
             signal,
@@ -795,6 +864,8 @@ export async function* routeAndStream(params: {
             prompt,
             history,
             classification,
+            timezone,
+            locale,
             sourcesOut: collectedSources,
             getWebFallback,
             signal,
@@ -812,6 +883,8 @@ export async function* routeAndStream(params: {
             images: null,
             classification,
             mode,
+            timezone,
+            locale,
             sourcesOut: collectedSources,
             getWebFallback,
             signal,
@@ -825,6 +898,8 @@ export async function* routeAndStream(params: {
             history,
             images: null,
             classification,
+            timezone,
+            locale,
             sourcesOut: collectedSources,
             getWebFallback,
             signal,
@@ -837,6 +912,8 @@ export async function* routeAndStream(params: {
             prompt,
             history,
             classification,
+            timezone,
+            locale,
             sourcesOut: collectedSources,
             getWebFallback,
             signal,
