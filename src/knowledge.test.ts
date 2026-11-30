@@ -4,7 +4,13 @@ import type { InValue } from '@libsql/client';
 import { KnowledgeStore, VECTOR_SCAN_MAX_ENTRIES, VECTOR_SCAN_WARNING_THRESHOLD } from './knowledge.ts';
 import { applySchemaToClient, createLibsqlClient } from './db.ts';
 import { buildSystemInstruction, classifyPrompt } from './context.ts';
-import { getGeminiCandidateModels, getProviderChainOrder } from './router.ts';
+import {
+  executeGeminiModelChain,
+  getGeminiCandidateModels,
+  getProviderChainOrder,
+  getRetryBackoffDelayMs,
+  getVisionCandidateModels,
+} from './router.ts';
 
 test('KnowledgeStore applies _migrations table and enforces FTS5 INSERT/UPDATE/DELETE triggers', async () => {
   const store = new KnowledgeStore(':memory:');
@@ -346,18 +352,22 @@ test('system prompt enforces natural-language tone & persona adaptability', () =
   assert.match(sysPrompt, /Si el usuario pidió un tono, estilo o personaje específico, mantenlo/i);
 });
 
-test('multimodal image routing forces Google AI Studio (gemini-3.8-flash) and ignores OpenRouter/Groq', () => {
+test('multimodal image routing prioritizes gemini-3.8-flash with gemini-3.1-flash-lite fallback and ignores OpenRouter/Groq', () => {
   assert.deepEqual(getProviderChainOrder(true), ['Google AI Studio']);
   assert.deepEqual(getProviderChainOrder(false), ['OpenRouter', 'Google AI Studio', 'Groq']);
 
+  assert.deepEqual(getVisionCandidateModels(), ['gemini-3.8-flash', 'gemini-3.1-flash-lite']);
+  assert.deepEqual(
+    getGeminiCandidateModels('gemini-3.1-flash-lite', getVisionCandidateModels()),
+    ['gemini-3.8-flash', 'gemini-3.1-flash-lite']
+  );
   assert.deepEqual(
     getGeminiCandidateModels('gemini-3.1-flash-lite', 'gemini-3.8-flash'),
     ['gemini-3.8-flash']
   );
-  assert.deepEqual(getGeminiCandidateModels('gemini-3.1-flash-lite'), [
-    'gemini-3.1-flash-lite',
-    'gemini-3.8-flash',
-  ]);
+
+  assert.equal(getRetryBackoffDelayMs(1), 1000);
+  assert.equal(getRetryBackoffDelayMs(2), 2000);
 
   const multimodalClass = classifyPrompt({
     prompt: 'Describe esta captura',
@@ -368,7 +378,75 @@ test('multimodal image routing forces Google AI Studio (gemini-3.8-flash) and ig
   assert.equal(multimodalClass.requiresLiveSearch, false);
 });
 
-test('routeAndStream strictly blocks OpenRouter/Groq fallback when images are present', async () => {
+test('executeGeminiModelChain retries twice with 1s and 2s backoff before falling back to gemini-3.1-flash-lite on 503/429/timeout', async () => {
+  const attempts: Array<{ model: string; attempt: number }> = [];
+  const sleepDelays: number[] = [];
+  let flashAttempts = 0;
+
+  const chunks: string[] = [];
+  for await (const txt of executeGeminiModelChain({
+    candidateModels: getVisionCandidateModels(),
+    sleep: async (ms) => {
+      sleepDelays.push(ms);
+    },
+    streamModel: async function* (modelName) {
+      if (modelName === 'gemini-3.8-flash') {
+        flashAttempts += 1;
+        attempts.push({ model: modelName, attempt: flashAttempts });
+        if (flashAttempts === 1) {
+          throw new Error('got status: 503 Service Unavailable. {"error":{"code":503,"message":"This model is currently experiencing high demand."}}');
+        }
+        if (flashAttempts === 2) {
+          throw new Error('429 RESOURCE_EXHAUSTED');
+        }
+        throw new Error('Request timeout');
+      }
+      attempts.push({ model: modelName, attempt: 1 });
+      yield { text: 'Análisis completado con respaldo multimodal.' };
+    },
+  })) {
+    chunks.push(txt);
+  }
+
+  assert.equal(chunks.join(''), 'Análisis completado con respaldo multimodal.');
+  assert.deepEqual(sleepDelays, [1000, 2000]);
+  assert.deepEqual(attempts, [
+    { model: 'gemini-3.8-flash', attempt: 1 },
+    { model: 'gemini-3.8-flash', attempt: 2 },
+    { model: 'gemini-3.8-flash', attempt: 3 },
+    { model: 'gemini-3.1-flash-lite', attempt: 1 },
+  ]);
+});
+
+test('executeGeminiModelChain retries twice with 1s/2s backoff before throwing when all vision models return 503', async () => {
+  const sleepDelays: number[] = [];
+  await assert.rejects(
+    async () => {
+      for await (const _chunk of executeGeminiModelChain({
+        candidateModels: getVisionCandidateModels(),
+        sleep: async (ms) => {
+          sleepDelays.push(ms);
+        },
+        streamModel: async function* () {
+          throw new Error(
+            'got status: 503 Service Unavailable. {"error":{"code":503,"message":"This model is currently experiencing high demand.","status":"UNAVAILABLE"}}'
+          );
+        },
+      })) {
+        // unreachable
+      }
+    },
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /gemini-3\.1-flash-lite: 503 This model is currently experiencing high demand/i);
+      assert.equal(err.message.includes('{'), false);
+      return true;
+    }
+  );
+  assert.deepEqual(sleepDelays, [1000, 2000, 1000, 2000]);
+});
+
+test('routeAndStream emits friendly high-demand vision error and never falls back to OpenRouter/Groq', async () => {
   const { routeAndStream } = await import('./router.ts');
   const prevGemini = process.env.GEMINI_API_KEY;
   delete process.env.GEMINI_API_KEY;
@@ -391,7 +469,7 @@ test('routeAndStream strictly blocks OpenRouter/Groq fallback when images are pr
     assert.equal(events.some((e) => e.type === 'failover'), false);
     const errEv = events.find((e) => e.type === 'error');
     assert.ok(errEv);
-    assert.match(errEv.message || '', /gemini-3\.8-flash/i);
+    assert.match(errEv.message || '', /GEMINI_API_KEY no configurada/i);
   } finally {
     if (prevGemini !== undefined) {
       process.env.GEMINI_API_KEY = prevGemini;

@@ -661,10 +661,31 @@ function scrollToBottom() {
   });
 }
 
+const FRIENDLY_VISION_ERROR_MESSAGE =
+  'El proveedor de visión está experimentando alta demanda. Por favor, intenta de nuevo en unos segundos';
+
+function formatChatErrorMessage(rawMessage, { isVision = false, statusCode = 0 } = {}) {
+  const msg = String(rawMessage || '').trim();
+  if (isVision) {
+    if (/GEMINI_API_KEY no configurada/i.test(msg)) {
+      return 'GEMINI_API_KEY no configurada. Agrégala en Ajustes (BYOK) o en el servidor para analizar imágenes.';
+    }
+    if ((statusCode === 400 || statusCode === 413) && msg && !msg.startsWith('{') && !msg.startsWith('[')) {
+      return msg;
+    }
+    return FRIENDLY_VISION_ERROR_MESSAGE;
+  }
+  if (msg.startsWith('{') || msg.startsWith('[')) {
+    return 'Error temporal del proveedor de IA. Por favor, intenta de nuevo en unos segundos.';
+  }
+  return msg || 'Error al procesar la consulta.';
+}
+
 // ── Streaming SSE Chat Handler ───────────────────────────────────────────────
 async function handleSend() {
   const text = chatTextarea.value.trim();
   const sentImages = [...attachedImages];
+  const isVisionRequest = sentImages.length > 0;
   if ((!text && sentImages.length === 0) || isStreaming) return;
 
   if (!activeSessionId || isSessionDeleted(activeSessionId)) {
@@ -737,8 +758,13 @@ async function handleSend() {
     if (!response.ok || !response.body) {
       let detail = '';
       try {
-        const errPayload = await response.json();
-        detail = errPayload?.detail || '';
+        const rawErrText = await response.text();
+        try {
+          const errPayload = JSON.parse(rawErrText);
+          detail = errPayload?.detail || errPayload?.error?.message || '';
+        } catch {
+          detail = rawErrText;
+        }
       } catch {
         detail = '';
       }
@@ -754,6 +780,7 @@ async function handleSend() {
     let accumulatedText = '';
     let isFirstChunk = true;
     let shouldDelayedMemoryRefresh = false;
+    let receivedTerminalEvent = false;
 
     const scheduleRender = () => {
       if (renderRafId !== null) return;
@@ -801,6 +828,7 @@ async function handleSend() {
             accumulatedText += event.text;
             scheduleRender();
           } else if (event.type === 'done') {
+            receivedTerminalEvent = true;
             if (renderRafId !== null) {
               cancelAnimationFrame(renderRafId);
               renderRafId = null;
@@ -839,17 +867,27 @@ async function handleSend() {
               routingNoteEl.innerHTML = sanitizeMarkdown(event.failover_note);
             }
           } else if (event.type === 'error') {
+            receivedTerminalEvent = true;
             if (renderRafId !== null) {
               cancelAnimationFrame(renderRafId);
               renderRafId = null;
             }
             contentEl.classList.remove('streaming');
-            contentEl.innerHTML = `<div class="error-inline">${escapeHTML(event.message)}</div>`;
+            const friendlyMsg = formatChatErrorMessage(event.message, { isVision: isVisionRequest });
+            contentEl.innerHTML = `<div class="error-inline">${escapeHTML(friendlyMsg)}</div>`;
           }
         } catch {
           // Ignorar fragmento malformado
         }
       }
+    }
+
+    if (!receivedTerminalEvent && !activeStreamController.signal.aborted) {
+      contentEl.classList.remove('streaming');
+      const fallbackErr = isVisionRequest
+        ? FRIENDLY_VISION_ERROR_MESSAGE
+        : 'La conexión con el motor Nova se interrumpió antes de completar la respuesta.';
+      contentEl.innerHTML = `<div class="error-inline">${escapeHTML(fallbackErr)}</div>`;
     }
 
     await fetchSessions(sessionSearchInput.value);
@@ -870,9 +908,18 @@ async function handleSend() {
     if (err && err.name === 'AbortError') {
       return;
     }
-    const errText = err && err.isServerResponse && err.message
-      ? `Error del servidor (${err.statusCode || 'API'}): ${err.message}`
-      : 'Error de conexión con el motor Nova. Verifica tu red o la disponibilidad del servidor.';
+    let errText;
+    if (isVisionRequest) {
+      errText = formatChatErrorMessage(err?.message, {
+        isVision: true,
+        statusCode: err?.statusCode || 0,
+      });
+    } else {
+      errText =
+        err && err.isServerResponse && err.message
+          ? `Error del servidor (${err.statusCode || 'API'}): ${formatChatErrorMessage(err.message)}`
+          : 'Error de conexión con el motor Nova. Verifica tu red o la disponibilidad del servidor.';
+    }
     contentEl.innerHTML = `<div class="error-inline">${escapeHTML(errText)}</div>`;
   } finally {
     activeStreamController = null;

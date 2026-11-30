@@ -135,15 +135,37 @@ function redactSecretTokens(text: string): string {
 function extractErrorMessage(raw: unknown): string {
   if (!raw) return 'Error desconocido';
   const str = raw instanceof Error ? raw.message : String(raw);
-  try {
-    const parsed = JSON.parse(str);
-    const msg = parsed?.error?.message || parsed?.[0]?.error?.message || parsed?.message;
-    if (typeof msg === 'string') return redactSecretTokens(msg.trim());
-  } catch {
-    // No es JSON simple
+  const statusMatch = str.match(/\b(429|500|502|503|504)\b/);
+  const statusPrefix = statusMatch ? `${statusMatch[1]} ` : '';
+
+  const tryParseMsg = (candidate: string): string | null => {
+    try {
+      const parsed = JSON.parse(candidate);
+      const msg = parsed?.error?.message || parsed?.[0]?.error?.message || parsed?.message;
+      if (typeof msg === 'string' && msg.trim()) {
+        return redactSecretTokens(msg.trim());
+      }
+    } catch {
+      // No es JSON válido
+    }
+    return null;
+  };
+
+  const directMsg = tryParseMsg(str);
+  if (directMsg) {
+    return `${statusPrefix}${directMsg}`.trim();
   }
+
+  const embeddedJson = str.match(/\{[\s\S]*\}/);
+  if (embeddedJson) {
+    const embeddedMsg = tryParseMsg(embeddedJson[0]);
+    if (embeddedMsg) {
+      return `${statusPrefix}${embeddedMsg}`.trim();
+    }
+  }
+
   const clean = redactSecretTokens(str.replace(/[\r\n\t]+/g, ' ').trim());
-  return clean.length > 70 ? `${clean.slice(0, 67)}…` : clean;
+  return clean.length > 100 ? `${clean.slice(0, 97)}…` : clean;
 }
 
 function isValidGeminiChatModel(model: string): boolean {
@@ -159,13 +181,35 @@ function supportsGoogleSearch(modelName: string): boolean {
   return !modelName.includes('flash-lite');
 }
 
+export const VISION_FALLBACK_MODELS = ['gemini-3.8-flash', 'gemini-3.1-flash-lite'] as const;
+export const RETRY_BACKOFF_DELAYS_MS = [1000, 2000] as const;
+
+export function getRetryBackoffDelayMs(attempt: number): number {
+  if (attempt <= 1) return RETRY_BACKOFF_DELAYS_MS[0];
+  return RETRY_BACKOFF_DELAYS_MS[attempt - 1] ?? RETRY_BACKOFF_DELAYS_MS[RETRY_BACKOFF_DELAYS_MS.length - 1];
+}
+
+export function isTransientProviderError(message: string): boolean {
+  return /503|429|502|504|UNAVAILABLE|SERVICE_UNAVAILABLE|RESOURCE_EXHAUSTED|high demand|overloaded|timeout|timed out|abort|ECONNRESET|ETIMEDOUT|fetch/i.test(
+    message
+  );
+}
+
+export function getVisionCandidateModels(): string[] {
+  return [...VISION_FALLBACK_MODELS];
+}
+
 export function getGeminiCandidateModels(
   configuredModel?: string,
-  forceModel?: string
+  forceModels?: string | string[]
 ): string[] {
-  const forced = (forceModel || '').trim();
-  if (forced) {
-    return [forced];
+  if (Array.isArray(forceModels)) {
+    const forcedList = forceModels.map((m) => m.trim()).filter(Boolean);
+    if (forcedList.length > 0) {
+      return Array.from(new Set(forcedList));
+    }
+  } else if (typeof forceModels === 'string' && forceModels.trim()) {
+    return [forceModels.trim()];
   }
   const configured = (configuredModel || '').trim();
   return Array.from(
@@ -397,6 +441,88 @@ async function* callOpenRouter(params: {
 
 // ── Google AI Studio (Fallback de Chat: gemini-3.8-flash -> flash-preview) ───
 
+export async function* executeGeminiModelChain<TChunk extends { text?: string; groundingChunks?: Array<{ uri: string; title?: string }> }>(params: {
+  candidateModels: string[];
+  signal?: AbortSignal;
+  sleep?: (ms: number, abortSignal?: AbortSignal) => Promise<void>;
+  streamModel: (modelName: string, attemptSignal: AbortSignal) => AsyncIterable<TChunk>;
+  onGrounding?: (sources: GroundingSource[]) => void;
+}): AsyncGenerator<string, void, unknown> {
+  const { candidateModels, signal, streamModel, onGrounding } = params;
+  const sleep =
+    params.sleep ??
+    ((ms: number, abortSignal?: AbortSignal) =>
+      new Promise<void>((resolve) => {
+        if (abortSignal?.aborted) return resolve();
+        const timer = setTimeout(() => {
+          if (abortSignal) abortSignal.removeEventListener('abort', onAbort);
+          resolve();
+        }, ms);
+        const onAbort = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        if (abortSignal) abortSignal.addEventListener('abort', onAbort, { once: true });
+      }));
+
+  let lastError: string | null = null;
+  let streamedAny = false;
+
+  for (const modelName of candidateModels) {
+    if (signal?.aborted) break;
+    // 1 intento inicial + 2 reintentos automáticos (1s y 2s) antes de pasar al fallback o lanzar error
+    const maxAttempts = 3;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (signal?.aborted) break;
+      const perAttemptTimeoutMs = modelName === 'gemini-3.1-flash-lite' ? 30000 : 15000;
+      const { controller, cleanup } = createLinkedController(perAttemptTimeoutMs, signal);
+
+      try {
+        const responseStream = streamModel(modelName, controller.signal);
+
+        for await (const chunk of responseStream) {
+          if (signal?.aborted) break;
+
+          if (chunk.groundingChunks && chunk.groundingChunks.length > 0 && onGrounding) {
+            onGrounding(
+              chunk.groundingChunks.map((gc) => ({
+                uri: gc.uri,
+                title: gc.title || gc.uri,
+              }))
+            );
+          }
+
+          const text = chunk.text || '';
+          if (text) {
+            streamedAny = true;
+            yield text;
+          }
+        }
+
+        if (streamedAny) return;
+        throw new Error(`${modelName} devolvió una respuesta vacía`);
+      } catch (err) {
+        const parsedErr = extractErrorMessage(err);
+        console.warn(`[Gemini] Fallo en ${modelName} (intento ${attempt}/${maxAttempts}): ${parsedErr}`);
+        lastError = `${modelName}: ${parsedErr}`;
+        if (streamedAny) break;
+        const isTransient = isTransientProviderError(parsedErr) || controller.signal.aborted;
+        if (attempt < maxAttempts && isTransient && !signal?.aborted) {
+          const backoffMs = getRetryBackoffDelayMs(attempt); // 1000ms -> 2000ms
+          await sleep(backoffMs, signal);
+          continue;
+        }
+        break;
+      } finally {
+        cleanup();
+      }
+    }
+  }
+
+  throw new Error(lastError || 'No se pudo conectar a ningún modelo en Google AI Studio');
+}
+
 async function* callGemini(params: {
   prompt: string;
   history: HistoryEntry[];
@@ -405,7 +531,7 @@ async function* callGemini(params: {
   systemInstruction: string;
   sourcesOut: GroundingSource[];
   apiKey?: string;
-  forceModel?: string;
+  forceModels?: string | string[];
   signal?: AbortSignal;
 }): AsyncGenerator<string, void, unknown> {
   const apiKey = (params.apiKey || process.env.GEMINI_API_KEY || '').trim();
@@ -413,7 +539,7 @@ async function* callGemini(params: {
     throw new Error('GEMINI_API_KEY no configurada');
   }
 
-  const { prompt, history, images, classification, systemInstruction, sourcesOut, forceModel, signal } = params;
+  const { prompt, history, images, classification, systemInstruction, sourcesOut, forceModels, signal } = params;
 
   const ai = new GoogleGenAI({
     apiKey,
@@ -424,7 +550,7 @@ async function* callGemini(params: {
     },
   });
 
-  const candidateModels = getGeminiCandidateModels(process.env.GEMINI_MODEL, forceModel);
+  const candidateModels = getGeminiCandidateModels(process.env.GEMINI_MODEL, forceModels);
 
   const contents: Content[] = [];
   for (const h of history) {
@@ -442,105 +568,63 @@ async function* callGemini(params: {
   userParts.push({ text: prompt });
   contents.push({ role: 'user', parts: userParts });
 
-  let lastError: string | null = null;
-  let streamedAny = false;
   const seenUris = new Set<string>(sourcesOut.map((s) => s.uri));
 
-  const sleepWithSignal = (ms: number, abortSignal?: AbortSignal) =>
-    new Promise<void>((resolve) => {
-      if (abortSignal?.aborted) return resolve();
-      const timer = setTimeout(() => {
-        if (abortSignal) abortSignal.removeEventListener('abort', onAbort);
-        resolve();
-      }, ms);
-      const onAbort = () => {
-        clearTimeout(timer);
-        resolve();
+  yield* executeGeminiModelChain({
+    candidateModels,
+    signal,
+    onGrounding: (groundingItems) => {
+      for (const gc of groundingItems) {
+        if (gc.uri && !seenUris.has(gc.uri) && /^https?:\/\//i.test(gc.uri)) {
+          seenUris.add(gc.uri);
+          sourcesOut.push({
+            title: (gc.title || new URL(gc.uri).hostname).slice(0, 80),
+            uri: gc.uri,
+          });
+        }
+      }
+    },
+    streamModel: async function* (modelName, attemptSignal) {
+      const wantNativeSearch =
+        classification.requiresLiveSearch &&
+        classification.intent === 'text' &&
+        supportsGoogleSearch(modelName);
+
+      const config: Record<string, unknown> = {
+        systemInstruction,
+        abortSignal: attemptSignal,
       };
-      if (abortSignal) abortSignal.addEventListener('abort', onAbort, { once: true });
-    });
+      if (supportsThinkingLevel(modelName)) {
+        config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+      }
+      if (wantNativeSearch) {
+        config.tools = [{ googleSearch: {} }];
+      }
 
-  for (const modelName of candidateModels) {
-    if (signal?.aborted) break;
-    const maxAttempts = modelName === 'gemini-3.8-flash' ? 3 : 1;
+      const responseStream = await ai.models.generateContentStream({
+        model: modelName,
+        contents,
+        config,
+      });
 
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      if (signal?.aborted) break;
-      const perAttemptTimeoutMs = modelName === 'gemini-3.1-flash-lite' ? 30000 : 15000;
-      const { controller, cleanup } = createLinkedController(perAttemptTimeoutMs, signal);
-
-      try {
-        const wantNativeSearch =
-          classification.requiresLiveSearch &&
-          classification.intent === 'text' &&
-          supportsGoogleSearch(modelName);
-
-        const config: Record<string, unknown> = {
-          systemInstruction,
-          abortSignal: controller.signal,
-        };
-        if (supportsThinkingLevel(modelName)) {
-          config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-        }
-        if (wantNativeSearch) {
-          config.tools = [{ googleSearch: {} }];
-        }
-
-        const responseStream = await ai.models.generateContentStream({
-          model: modelName,
-          contents,
-          config,
-        });
-
-        for await (const chunk of responseStream) {
-          if (signal?.aborted) break;
-
-          const groundingChunks = chunk.candidates?.[0]?.groundingMetadata?.groundingChunks;
-          if (Array.isArray(groundingChunks)) {
-            for (const gc of groundingChunks) {
-              const uri = gc?.web?.uri;
-              const title = gc?.web?.title;
-              if (uri && !seenUris.has(uri) && /^https?:\/\//i.test(uri)) {
-                seenUris.add(uri);
-                sourcesOut.push({
-                  title: (title || new URL(uri).hostname).slice(0, 80),
-                  uri,
-                });
-              }
+      for await (const chunk of responseStream) {
+        const groundingChunks = chunk.candidates?.[0]?.groundingMetadata?.groundingChunks;
+        const extractedSources: Array<{ uri: string; title?: string }> = [];
+        if (Array.isArray(groundingChunks)) {
+          for (const gc of groundingChunks) {
+            const uri = gc?.web?.uri;
+            if (uri) {
+              extractedSources.push({ uri, title: gc?.web?.title });
             }
           }
-
-          const text = chunk.text || '';
-          if (text) {
-            streamedAny = true;
-            yield text;
-          }
         }
-
-        if (streamedAny) return;
-        break;
-      } catch (err) {
-        const parsedErr = extractErrorMessage(err);
-        console.warn(`[Gemini] Fallo en ${modelName} (intento ${attempt}/${maxAttempts}): ${parsedErr}`);
-        lastError = `${modelName}: ${parsedErr}`;
-        if (streamedAny) break;
-        const isTransient =
-          /503|429|UNAVAILABLE|RESOURCE_EXHAUSTED|high demand|timeout|abort|ECONNRESET|fetch/i.test(
-            parsedErr
-          );
-        if (attempt < maxAttempts && isTransient && !signal?.aborted) {
-          const backoffMs = 500 * Math.pow(2, attempt - 1); // 500ms, 1000ms
-          await sleepWithSignal(backoffMs, signal);
-          continue;
-        }
-        break;
-      } finally {
-        cleanup();
+        yield {
+          text: chunk.text || '',
+          groundingChunks: extractedSources,
+        };
       }
-    }
-  }
-
-  throw new Error(lastError || 'No se pudo conectar a ningún modelo en Google AI Studio');
+    },
+  });
 }
 
 // ── Groq (Último recurso absoluto para Chat; reservado para LLM Judge) ───────
@@ -1166,7 +1250,7 @@ export async function* routeAndStream(params: {
   let chain: ChainEntry[];
 
   if (hasImages) {
-    // Multimodalidad: forzar exclusivamente gemini-3.8-flash (ignorando OpenRouter y Groq)
+    // Multimodalidad: gemini-3.8-flash con fallback automático a gemini-3.1-flash-lite (ignorando OpenRouter y Groq)
     chain = [
       [
         'Google AI Studio',
@@ -1179,7 +1263,7 @@ export async function* routeAndStream(params: {
             systemInstruction,
             sourcesOut: collectedSources,
             apiKey: keys?.geminiKey,
-            forceModel: 'gemini-3.8-flash',
+            forceModels: getVisionCandidateModels(),
             signal,
           }),
       ],
@@ -1231,7 +1315,6 @@ export async function* routeAndStream(params: {
   let activeProvider: string | null = null;
   let streamSuccessful = false;
   let fullResponseText = '';
-  let lastErrorDetail = '';
 
   for (let i = 0; i < chain.length; i++) {
     if (signal?.aborted) break;
@@ -1263,7 +1346,6 @@ export async function* routeAndStream(params: {
     } catch (err) {
       if (signal?.aborted) break;
       const errMsg = extractErrorMessage(err);
-      lastErrorDetail = errMsg;
       const safeReason = errMsg.includes('429')
         ? 'Límite de cuota (429)'
         : errMsg.toLowerCase().includes('abort') || errMsg.toLowerCase().includes('timeout')
@@ -1300,11 +1382,11 @@ export async function* routeAndStream(params: {
     yield {
       type: 'error',
       message: missingGeminiKey
-        ? 'GEMINI_API_KEY no configurada. Agrégala en Ajustes (BYOK) o en el servidor para analizar imágenes con gemini-3.8-flash.'
+        ? 'GEMINI_API_KEY no configurada. Agrégala en Ajustes (BYOK) o en el servidor para analizar imágenes.'
         : hasImages
-        ? `No se pudo procesar la imagen con gemini-3.8-flash (${lastErrorDetail || 'error temporal del proveedor'}).`
+        ? 'El proveedor de visión está experimentando alta demanda. Por favor, intenta de nuevo en unos segundos.'
         : 'Todos los proveedores se encuentran temporalmente agotados o con límite de cuota (429/5xx).',
-      retry_seconds: 60,
+      retry_seconds: hasImages ? 15 : 60,
     };
   } else {
     let failoverNote = '';
