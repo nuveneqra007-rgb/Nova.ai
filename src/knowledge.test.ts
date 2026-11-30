@@ -4,6 +4,7 @@ import type { InValue } from '@libsql/client';
 import { KnowledgeStore, VECTOR_SCAN_MAX_ENTRIES, VECTOR_SCAN_WARNING_THRESHOLD } from './knowledge.ts';
 import { applySchemaToClient, createLibsqlClient } from './db.ts';
 import { buildSystemInstruction, classifyPrompt } from './context.ts';
+import { getGeminiCandidateModels, getProviderChainOrder } from './router.ts';
 
 test('KnowledgeStore applies _migrations table and enforces FTS5 INSERT/UPDATE/DELETE triggers', async () => {
   const store = new KnowledgeStore(':memory:');
@@ -343,4 +344,57 @@ test('system prompt enforces natural-language tone & persona adaptability', () =
   const sysPrompt = buildSystemInstruction(classification, '', 'UTC', 'es-DO');
   assert.match(sysPrompt, /priorizando la instrucción del usuario sobre tu tono por defecto/i);
   assert.match(sysPrompt, /Si el usuario pidió un tono, estilo o personaje específico, mantenlo/i);
+});
+
+test('multimodal image routing forces Google AI Studio (gemini-3.8-flash) and ignores OpenRouter/Groq', () => {
+  assert.deepEqual(getProviderChainOrder(true), ['Google AI Studio']);
+  assert.deepEqual(getProviderChainOrder(false), ['OpenRouter', 'Google AI Studio', 'Groq']);
+
+  assert.deepEqual(
+    getGeminiCandidateModels('gemini-3.1-flash-lite', 'gemini-3.8-flash'),
+    ['gemini-3.8-flash']
+  );
+  assert.deepEqual(getGeminiCandidateModels('gemini-3.1-flash-lite'), [
+    'gemini-3.1-flash-lite',
+    'gemini-3.8-flash',
+  ]);
+
+  const multimodalClass = classifyPrompt({
+    prompt: 'Describe esta captura',
+    mode: 'code',
+    hasImages: true,
+  });
+  assert.equal(multimodalClass.intent, 'vision');
+  assert.equal(multimodalClass.requiresLiveSearch, false);
+});
+
+test('routeAndStream strictly blocks OpenRouter/Groq fallback when images are present', async () => {
+  const { routeAndStream } = await import('./router.ts');
+  const prevGemini = process.env.GEMINI_API_KEY;
+  delete process.env.GEMINI_API_KEY;
+  try {
+    const events = [];
+    for await (const ev of routeAndStream({
+      prompt: 'Analiza esta imagen',
+      images: ['data:image/png;base64,iVBORw0KGgo='],
+      keys: {
+        groqKey: 'gsk_test_ignored',
+        openrouterKey: 'sk-or-test_ignored',
+      },
+    })) {
+      events.push(ev);
+    }
+    const providersAttempted = events
+      .filter((e) => e.type === 'connecting')
+      .map((e) => e.provider);
+    assert.deepEqual(providersAttempted, ['Google AI Studio']);
+    assert.equal(events.some((e) => e.type === 'failover'), false);
+    const errEv = events.find((e) => e.type === 'error');
+    assert.ok(errEv);
+    assert.match(errEv.message || '', /gemini-3\.8-flash/i);
+  } finally {
+    if (prevGemini !== undefined) {
+      process.env.GEMINI_API_KEY = prevGemini;
+    }
+  }
 });

@@ -268,7 +268,7 @@ chatTextarea.addEventListener('keydown', (e) => {
 
 const ALLOWED_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 const SAFE_IMAGE_DATA_URL = /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/;
-const MAX_IMAGE_BYTES = 2 * 1024 * 1024; // 2 MB por imagen
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MB por imagen
 
 async function processImageFiles(files) {
   if (attachedImages.length + files.length > 3) {
@@ -281,7 +281,7 @@ async function processImageFiles(files) {
       continue;
     }
     if (file.size > MAX_IMAGE_BYTES) {
-      showDockNotice(`La imagen "${file.name || 'adjunta'}" supera el límite de 2 MB.`);
+      showDockNotice(`La imagen "${file.name || 'adjunta'}" supera el límite de 5 MB.`);
       continue;
     }
     try {
@@ -411,10 +411,33 @@ function enhanceCodeBlocks(container) {
     }
 
     const codeEl = pre.querySelector('code');
+    const rawCode = codeEl ? codeEl.textContent || '' : pre.textContent || '';
     let lang = 'código';
     if (codeEl && codeEl.className) {
       const match = codeEl.className.match(/language-([a-zA-Z0-9_+-]+)/);
       if (match) lang = match[1];
+    }
+
+    if (codeEl && typeof window.hljs !== 'undefined' && codeEl.dataset.highlighted !== 'yes') {
+      try {
+        if (lang !== 'código' && typeof window.hljs.getLanguage === 'function' && !window.hljs.getLanguage(lang)) {
+          // Lenguaje no reconocido explícitamente: permitir autodetección sin clase desconocida
+          codeEl.classList.remove(`language-${lang}`);
+        }
+        if (typeof window.hljs.highlightElement === 'function') {
+          window.hljs.highlightElement(codeEl);
+          if (lang === 'código') {
+            const detected = Array.from(codeEl.classList).find(
+              (cls) => cls.startsWith('language-') && cls !== 'language-undefined'
+            );
+            if (detected) {
+              lang = detected.replace('language-', '');
+            }
+          }
+        }
+      } catch {
+        // Conservar bloque sin colorear si falla el resaltador
+      }
     }
 
     const wrapper = document.createElement('div');
@@ -424,20 +447,21 @@ function enhanceCodeBlocks(container) {
     header.className = 'code-block-header';
 
     const langLabel = document.createElement('span');
+    langLabel.className = 'code-block-lang';
     langLabel.textContent = lang;
 
     const copyBtn = document.createElement('button');
     copyBtn.type = 'button';
     copyBtn.className = 'copy-code-btn';
-    copyBtn.textContent = 'Copiar';
+    copyBtn.textContent = 'Copiar código';
+    copyBtn.setAttribute('aria-label', `Copiar código ${lang}`);
     copyBtn.addEventListener('click', async () => {
-      const rawCode = codeEl ? codeEl.textContent : pre.textContent;
       try {
-        await navigator.clipboard.writeText(rawCode || '');
+        await navigator.clipboard.writeText(rawCode);
         copyBtn.textContent = 'Copiado';
         copyBtn.classList.add('copied');
         setTimeout(() => {
-          copyBtn.textContent = 'Copiar';
+          copyBtn.textContent = 'Copiar código';
           copyBtn.classList.remove('copied');
         }, 1800);
       } catch {

@@ -91,13 +91,30 @@ app.use((req, res, next) => {
   })(req, res, next);
 });
 
-app.use(express.json({ limit: '5mb' }));
+app.use(express.json({ limit: '24mb' }));
+
+app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (
+    err &&
+    typeof err === 'object' &&
+    'type' in err &&
+    (err as { type?: string }).type === 'entity.too.large'
+  ) {
+    if (!res.headersSent) {
+      res.status(413).json({
+        detail: 'El tamaño de la carga útil supera el límite permitido (máx. 5 MB por imagen).',
+      });
+    }
+    return;
+  }
+  next(err);
+});
 
 // ── Signed HttpOnly Session Cookie (Anti-IDOR) ───────────────────────────────
 const SESSION_COOKIE_NAME = 'nova_sid';
 const USER_ID_REGEX = /^usr_[a-f0-9]{16,32}$/;
 const SAFE_IMAGE_DATA_URL = /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/;
-const MAX_IMAGE_BASE64_LENGTH = 3_000_000; // ~2.2 MB binario por imagen
+const MAX_IMAGE_BASE64_LENGTH = 7_200_000; // ~5 MB binario por imagen en Base64
 
 function getSessionSecret(): string {
   const explicit = (process.env.SESSION_SECRET || '').trim();
@@ -365,7 +382,7 @@ apiRouter.post('/chat', async (req, res) => {
         !SAFE_IMAGE_DATA_URL.test(item)
       ) {
         res.status(400).json({
-          detail: 'Formato de imagen inválido. Solo se permiten PNG, JPEG, WEBP o GIF (máx. 2 MB).',
+          detail: 'Formato de imagen inválido o demasiado grande. Solo PNG, JPEG, WEBP o GIF (máx. 5 MB).',
         });
         return;
       }

@@ -1024,6 +1024,7 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
   padding: 6px 12px;
   background: var(--bg-elevated);
   border-bottom: 1px solid var(--border-subtle);
@@ -1032,7 +1033,16 @@ html, body {
   color: var(--text-secondary);
 }
 
+.code-block-lang {
+  text-transform: lowercase;
+  letter-spacing: 0.02em;
+  color: var(--text-secondary);
+}
+
 .copy-code-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   background: transparent;
   border: 1px solid var(--border-subtle);
   border-radius: 5px;
@@ -1041,6 +1051,8 @@ html, body {
   font-size: 0.72rem;
   font-weight: 500;
   padding: 3px 9px;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   transition: background-color 0.15s var(--ease-out), color 0.15s var(--ease-out), border-color 0.15s var(--ease-out);
 }
@@ -1058,11 +1070,11 @@ html, body {
 
 .assistant-content pre {
   background: var(--bg-code);
-  padding: 14px;
+  padding: 14px 16px;
   overflow-x: auto;
   font-family: var(--font-mono);
   font-size: 0.82rem;
-  line-height: 1.55;
+  line-height: 1.58;
   margin: 0;
 }
 
@@ -1071,11 +1083,15 @@ html, body {
   border-radius: 0;
 }
 
-.assistant-content pre code {
+.assistant-content pre code,
+.assistant-content pre code.hljs {
+  display: block;
   background: transparent;
   border: none;
   padding: 0;
   font-size: inherit;
+  color: #e4e4e7;
+  overflow-x: visible;
 }
 
 .routing-sources {
@@ -1184,6 +1200,11 @@ html, body {
   flex-direction: column;
   gap: 8px;
   font-size: 0.81rem;
+}
+
+.contradictions-box[hidden],
+.dispute-box[hidden] {
+  display: none;
 }
 
 .contradictions-title,

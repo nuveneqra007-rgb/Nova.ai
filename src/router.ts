@@ -159,6 +159,30 @@ function supportsGoogleSearch(modelName: string): boolean {
   return !modelName.includes('flash-lite');
 }
 
+export function getGeminiCandidateModels(
+  configuredModel?: string,
+  forceModel?: string
+): string[] {
+  const forced = (forceModel || '').trim();
+  if (forced) {
+    return [forced];
+  }
+  const configured = (configuredModel || '').trim();
+  return Array.from(
+    new Set(
+      [
+        isValidGeminiChatModel(configured) ? configured : '',
+        'gemini-3.8-flash',
+        'gemini-3.1-flash-lite',
+      ].filter(Boolean)
+    )
+  );
+}
+
+export function getProviderChainOrder(hasImages: boolean): string[] {
+  return hasImages ? ['Google AI Studio'] : ['OpenRouter', 'Google AI Studio', 'Groq'];
+}
+
 // ── OpenRouter (Primario para Chat rotando entre :free) ──────────────────────
 
 let cachedOpenRouterFreeModels: string[] = [];
@@ -381,6 +405,7 @@ async function* callGemini(params: {
   systemInstruction: string;
   sourcesOut: GroundingSource[];
   apiKey?: string;
+  forceModel?: string;
   signal?: AbortSignal;
 }): AsyncGenerator<string, void, unknown> {
   const apiKey = (params.apiKey || process.env.GEMINI_API_KEY || '').trim();
@@ -388,7 +413,7 @@ async function* callGemini(params: {
     throw new Error('GEMINI_API_KEY no configurada');
   }
 
-  const { prompt, history, images, classification, systemInstruction, sourcesOut, signal } = params;
+  const { prompt, history, images, classification, systemInstruction, sourcesOut, forceModel, signal } = params;
 
   const ai = new GoogleGenAI({
     apiKey,
@@ -399,16 +424,7 @@ async function* callGemini(params: {
     },
   });
 
-  const configuredModel = (process.env.GEMINI_MODEL || '').trim();
-  const candidateModels = Array.from(
-    new Set(
-      [
-        isValidGeminiChatModel(configuredModel) ? configuredModel : '',
-        'gemini-3.8-flash',
-        'gemini-3.1-flash-lite',
-      ].filter(Boolean)
-    )
-  );
+  const candidateModels = getGeminiCandidateModels(process.env.GEMINI_MODEL, forceModel);
 
   const contents: Content[] = [];
   for (const h of history) {
@@ -1150,6 +1166,7 @@ export async function* routeAndStream(params: {
   let chain: ChainEntry[];
 
   if (hasImages) {
+    // Multimodalidad: forzar exclusivamente gemini-3.8-flash (ignorando OpenRouter y Groq)
     chain = [
       [
         'Google AI Studio',
@@ -1162,33 +1179,7 @@ export async function* routeAndStream(params: {
             systemInstruction,
             sourcesOut: collectedSources,
             apiKey: keys?.geminiKey,
-            signal,
-          }),
-      ],
-      [
-        'OpenRouter Vision',
-        () =>
-          callOpenRouter({
-            prompt,
-            modelName: 'openrouter/free',
-            history,
-            images,
-            classification,
-            systemInstruction,
-            apiKey: keys?.openrouterKey,
-            signal,
-          }),
-      ],
-      [
-        'Groq Vision',
-        () =>
-          callGroqLastResort({
-            prompt,
-            history,
-            images,
-            classification,
-            systemInstruction,
-            apiKey: keys?.groqKey,
+            forceModel: 'gemini-3.8-flash',
             signal,
           }),
       ],
@@ -1240,6 +1231,7 @@ export async function* routeAndStream(params: {
   let activeProvider: string | null = null;
   let streamSuccessful = false;
   let fullResponseText = '';
+  let lastErrorDetail = '';
 
   for (let i = 0; i < chain.length; i++) {
     if (signal?.aborted) break;
@@ -1271,6 +1263,7 @@ export async function* routeAndStream(params: {
     } catch (err) {
       if (signal?.aborted) break;
       const errMsg = extractErrorMessage(err);
+      lastErrorDetail = errMsg;
       const safeReason = errMsg.includes('429')
         ? 'Límite de cuota (429)'
         : errMsg.toLowerCase().includes('abort') || errMsg.toLowerCase().includes('timeout')
@@ -1302,10 +1295,15 @@ export async function* routeAndStream(params: {
   const totalLatencyMs = Date.now() - startTime;
 
   if (!streamSuccessful || !activeProvider) {
+    const missingGeminiKey =
+      hasImages && !((keys?.geminiKey || process.env.GEMINI_API_KEY || '').trim());
     yield {
       type: 'error',
-      message:
-        'Todos los proveedores se encuentran temporalmente agotados o con límite de cuota (429/5xx).',
+      message: missingGeminiKey
+        ? 'GEMINI_API_KEY no configurada. Agrégala en Ajustes (BYOK) o en el servidor para analizar imágenes con gemini-3.8-flash.'
+        : hasImages
+        ? `No se pudo procesar la imagen con gemini-3.8-flash (${lastErrorDetail || 'error temporal del proveedor'}).`
+        : 'Todos los proveedores se encuentran temporalmente agotados o con límite de cuota (429/5xx).',
       retry_seconds: 60,
     };
   } else {
