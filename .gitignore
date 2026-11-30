@@ -31,9 +31,12 @@ wheels/
 
 # Base de datos y caché
 *.db
+*.db-wal
+*.db-shm
 *.sqlite
 *.sqlite3
 /db/
+/data/*.db*
 /tmp/
 
 # IDEs y editores
@@ -52,3 +55,6 @@ yarn-error.log*
 # Node.js
 node_modules/
 package-lock.json
+
+# Build output (generado por `npm run build`)
+/public/
